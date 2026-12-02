@@ -1,0 +1,54 @@
+pub fn device_create(f: Foreign[miniaudio.Audio], mode: u32, channels: u32, ring_frames: u32,
+    use_null_backend: u32, mut err: Bytes) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
+
+pub fn device_destroy(f: Foreign[miniaudio.Audio], take dev: foreign.Ptr[miniaudio.DeviceHandle])
+
+pub fn device_start(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
+
+pub fn device_stop(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
+
+pub fn device_push_playback(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle],
+    pcm: Bytes) -> i32
+
+pub fn device_pull_capture(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle],
+    mut pcm: Bytes) -> i32
+
+pub fn device_pull_null_consumed(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[
+    miniaudio.DeviceHandle], mut pcm: Bytes) -> i32
+
+pub fn device_stats(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle],
+    mut out: Bytes) -> i32
+
+pub fn mixer_create(f: Foreign[miniaudio.Audio], max_voices: u32, mut err: Bytes) -> Option[
+    foreign.Ptr[miniaudio.MixerHandle]]
+
+pub fn mixer_destroy(f: Foreign[miniaudio.Audio], take mixer: foreign.Ptr[miniaudio.MixerHandle])
+
+pub fn mixer_set_listener(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[miniaudio.MixerHandle],
+    px: f32, py: f32, pz: f32, dx: f32, dy: f32, dz: f32, vx: f32, vy: f32, vz: f32) -> i32
+
+pub fn mixer_set_reverb(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[miniaudio.MixerHandle],
+    send: f32, decay_sec: f32) -> i32
+
+pub fn mixer_set_voice_spatial(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[
+    miniaudio.MixerHandle], voice_id: u32, px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32,
+    min_dist: f32, max_dist: f32, rolloff: f32, doppler_factor: f32, attenuation_model: u32,
+    gain_smooth_frames: u32) -> i32
+
+pub fn mixer_set_voice_flags(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[miniaudio.MixerHandle],
+    voice_id: u32, active: u32, use_hrtf: u32, gain: f32) -> i32
+
+pub fn mixer_set_voice_occlusion(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[
+    miniaudio.MixerHandle], voice_id: u32, thickness: f32) -> f32
+
+pub fn mixer_render_voice(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[miniaudio.MixerHandle],
+    voice_id: u32, mono_in: Bytes, mut stereo_out: Bytes) -> i32
+
+pub fn mixer_mix_add(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[miniaudio.MixerHandle],
+    voice_id: u32, mono_in: Bytes, mut stereo_accum: Bytes) -> i32
+
+pub fn mixer_apply_reverb(f: Foreign[miniaudio.Audio], mixer: foreign.Ptr[miniaudio.MixerHandle],
+    mut stereo_io: Bytes) -> i32
+
+pub fn hrtf_lookup_ir(f: Foreign[miniaudio.Audio], azimuth_deg: f32, elevation_deg: f32,
+    mut stereo_ir_out: Bytes) -> i32

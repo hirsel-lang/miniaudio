@@ -1,0 +1,282 @@
+/// Native miniaudio 48 kHz audio device bridge, 3D spatializer, MIT KEMAR HRTF
+/// convolver, and occlusion/reverb DSP hooks.
+pub opaque type Audio {}
+
+pub opaque type DeviceHandle {}
+
+pub opaque type MixerHandle {}
+
+pub const SAMPLE_RATE: u64 = 48000
+
+pub const HRTF_TAPS: u64 = 128
+
+pub type DeviceMode = Playback | Capture | Duplex
+
+pub type AttenuationModel = NoAttenuation | Inverse | Linear | Exponential
+
+pub type Error = BadArg | AllocFail | BackendError | InvalidState | OutOfRange | Unknown(i32)
+
+pub type Vec3 {
+    x: f32,
+    y: f32,
+    z: f32
+}
+
+pub type DeviceStats {
+    playback_overruns: u64,
+    playback_underruns: u64,
+    capture_overruns: u64,
+    capture_underruns: u64,
+    callback_frames_total: u64
+}
+
+pub opaque resource type Device: send {
+    f: Foreign[Audio],
+    p: foreign.Ptr[DeviceHandle],
+    channels: u64
+} drop(d) {
+    native.device_destroy(d.f, d.p)
+}
+
+pub opaque resource type Mixer: send {
+    f: Foreign[Audio],
+    p: foreign.Ptr[MixerHandle],
+    max_voices: u64
+} drop(m) {
+    native.mixer_destroy(m.f, m.p)
+}
+
+pub fn error_from_code(code: i32) -> Error {
+    match code {
+        - 1 => BadArg,
+        - 2 => AllocFail,
+        - 3 => BackendError,
+        - 4 => InvalidState,
+        - 5 => OutOfRange,
+        other => Unknown(other),
+    }
+}
+
+fn mode_code(mode: DeviceMode) -> u32 {
+    match mode {
+        Playback => 0,
+        Capture => 1,
+        Duplex => 2,
+    }
+}
+
+fn attenuation_code(model: AttenuationModel) -> u32 {
+    match model {
+        NoAttenuation => 0,
+        Inverse => 1,
+        Linear => 2,
+        Exponential => 3,
+    }
+}
+
+fn status(rc: i32) -> Result[(), Error] {
+    if rc < 0 {
+        Error(error_from_code(rc))
+    } else {
+        Ok(())
+    }
+}
+
+fn count(rc: i32) -> Result[u64, Error] {
+    if rc < 0 {
+        Error(error_from_code(rc))
+    } else {
+        let nonneg: u32 = int.narrow(rc)
+        Ok(int.widen(nonneg))
+    }
+}
+
+fn err_buffer() -> Bytes {
+    let mut b: Bytes = list.with_capacity(4)
+    list.fill(mut b, 4, 0)
+    b
+}
+
+fn read_err_code(b: Bytes) -> Error {
+    let raw: u32 = list.word_le(b, 0)
+    let code: i32 = int.truncate(raw)
+    if code < 0 {
+        error_from_code(code)
+    } else {
+        AllocFail
+    }
+}
+
+/// Opens a 48 kHz audio device backed by archive-owned lock-free SPSC rings.
+/// Pass `use_null_backend = true` for deterministic headless testing without
+/// host audio hardware.
+pub fn open_device(f: Foreign[Audio], mode: DeviceMode, channels: u64, ring_frames: u64,
+    use_null_backend: bool) -> Result[Device, Error] {
+    if (channels != 1 && channels != 2) || ring_frames < 64 {
+        return Error(BadArg)
+    }
+    let mut err = err_buffer()
+    let null_flag: u32 = if use_null_backend {
+        1
+    } else {
+        0
+    }
+    match native.device_create(f, mode_code(mode), int.narrow(channels), int.narrow(ring_frames),
+        null_flag, mut err) {
+        None => Error(read_err_code(err)),
+        Some(p) => match Device(f: f, p: p, channels: channels) {
+            Ok(take dev) => Ok(take dev),
+            Error((_, (grant, handle, _))) => {
+                native.device_destroy(grant, handle)
+                Error(AllocFail)
+            },
+        },
+    }
+}
+
+pub fn close_device(take dev: Device) {
+    let Device(f: f, p: p, channels: _) = take dev
+    native.device_destroy(f, p)
+}
+
+pub fn start_device(mut dev: Device) -> Result[(), Error] {
+    status(native.device_start(dev.f, dev.p))
+}
+
+pub fn stop_device(mut dev: Device) -> Result[(), Error] {
+    status(native.device_stop(dev.f, dev.p))
+}
+
+/// Pushes interleaved f32 PCM frames into the playback ring buffer.
+/// Returns the number of frames accepted; any excess frames are dropped and
+/// counted in `DeviceStats.playback_overruns`.
+pub fn push_playback(mut dev: Device, pcm: Bytes) -> Result[u64, Error] {
+    count(native.device_push_playback(dev.f, dev.p, pcm))
+}
+
+/// Pulls interleaved f32 PCM frames from the capture ring buffer.
+pub fn pull_capture(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] {
+    count(native.device_pull_capture(dev.f, dev.p, mut pcm))
+}
+
+/// Pulls frames consumed by the null-backend callback thread (null backend only).
+pub fn pull_null_consumed(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] {
+    count(native.device_pull_null_consumed(dev.f, dev.p, mut pcm))
+}
+
+pub fn device_stats(dev: Device) -> Result[DeviceStats, Error] {
+    let mut buf: Bytes = list.with_capacity(40)
+    list.fill(mut buf, 40, 0)
+    status(native.device_stats(dev.f, dev.p, mut buf))?
+    Ok(DeviceStats(
+        playback_overruns: list.word_le(buf, 0),
+        playback_underruns: list.word_le(buf, 8),
+        capture_overruns: list.word_le(buf, 16),
+        capture_underruns: list.word_le(buf, 24),
+        callback_frames_total: list.word_le(buf, 32),
+    ))
+}
+
+/// Creates a 48 kHz stereo spatial mixer with `max_voices` voice slots.
+pub fn create_mixer(f: Foreign[Audio], max_voices: u64) -> Result[Mixer, Error] {
+    if max_voices == 0 || max_voices > 4096 {
+        return Error(BadArg)
+    }
+    let mut err = err_buffer()
+    match native.mixer_create(f, int.narrow(max_voices), mut err) {
+        None => Error(read_err_code(err)),
+        Some(p) => match Mixer(f: f, p: p, max_voices: max_voices) {
+            Ok(take mixer) => Ok(take mixer),
+            Error((_, (grant, handle, _))) => {
+                native.mixer_destroy(grant, handle)
+                Error(AllocFail)
+            },
+        },
+    }
+}
+
+pub fn destroy_mixer(take mixer: Mixer) {
+    let Mixer(f: f, p: p, max_voices: _) = take mixer
+    native.mixer_destroy(f, p)
+}
+
+pub fn set_listener(mut mixer: Mixer, position: Vec3, direction: Vec3, velocity: Vec3) -> Result[(),
+    Error] {
+    status(native.mixer_set_listener(mixer.f, mixer.p, position.x, position.y, position.z,
+        direction.x, direction.y, direction.z, velocity.x, velocity.y, velocity.z))
+}
+
+/// Sets the listener reverb send level ([0, 1]) and decay time in seconds.
+pub fn set_reverb(mut mixer: Mixer, send: f32, decay_sec: f32) -> Result[(), Error] {
+    status(native.mixer_set_reverb(mixer.f, mixer.p, send, decay_sec))
+}
+
+pub fn set_voice_spatial(mut mixer: Mixer, voice_id: u64, position: Vec3, velocity: Vec3,
+    min_dist: f32, max_dist: f32, rolloff: f32, doppler_factor: f32, attenuation: AttenuationModel,
+    gain_smooth_frames: u64) -> Result[(), Error] {
+    if voice_id >= mixer.max_voices {
+        return Error(OutOfRange)
+    }
+    status(native.mixer_set_voice_spatial(mixer.f, mixer.p, int.narrow(voice_id), position.x,
+        position.y, position.z, velocity.x, velocity.y, velocity.z, min_dist, max_dist, rolloff,
+        doppler_factor, attenuation_code(attenuation), int.narrow(gain_smooth_frames)))
+}
+
+pub fn set_voice_flags(mut mixer: Mixer, voice_id: u64, active: bool, use_hrtf: bool, gain: f32) ->
+    Result[(), Error] {
+    if voice_id >= mixer.max_voices {
+        return Error(OutOfRange)
+    }
+    let active_u: u32 = if active {
+        1
+    } else {
+        0
+    }
+    let hrtf_u: u32 = if use_hrtf {
+        1
+    } else {
+        0
+    }
+    status(native.mixer_set_voice_flags(mixer.f, mixer.p, int.narrow(voice_id), active_u, hrtf_u,
+        gain))
+}
+
+/// Sets a voice's occlusion thickness (>= 0) and returns the resulting low-pass
+/// cutoff frequency in Hz.
+pub fn set_voice_occlusion(mut mixer: Mixer, voice_id: u64, thickness: f32) -> Result[f32, Error] {
+    if voice_id >= mixer.max_voices {
+        return Error(OutOfRange)
+    }
+    Ok(native.mixer_set_voice_occlusion(mixer.f, mixer.p, int.narrow(voice_id), thickness))
+}
+
+/// Renders one mono f32 voice buffer into an interleaved stereo f32 output buffer.
+pub fn render_voice(mut mixer: Mixer, voice_id: u64, mono_in: Bytes, mut stereo_out: Bytes) ->
+    Result[u64, Error] {
+    if voice_id >= mixer.max_voices {
+        return Error(OutOfRange)
+    }
+    count(native.mixer_render_voice(mixer.f, mixer.p, int.narrow(voice_id), mono_in,
+        mut stereo_out))
+}
+
+/// Renders one mono f32 voice buffer and adds it into an interleaved stereo f32 accumulator.
+pub fn mix_add(mut mixer: Mixer, voice_id: u64, mono_in: Bytes, mut stereo_accum: Bytes) -> Result[
+    u64, Error] {
+    if voice_id >= mixer.max_voices {
+        return Error(OutOfRange)
+    }
+    count(native.mixer_mix_add(mixer.f, mixer.p, int.narrow(voice_id), mono_in, mut stereo_accum))
+}
+
+/// Applies the listener reverb in-place to an interleaved stereo f32 buffer.
+pub fn apply_reverb(mut mixer: Mixer, mut stereo_io: Bytes) -> Result[u64, Error] {
+    count(native.mixer_apply_reverb(mixer.f, mixer.p, mut stereo_io))
+}
+
+/// Looks up the 128-frame interleaved stereo MIT KEMAR impulse response for
+/// `(azimuth_deg, elevation_deg)`.
+pub fn hrtf_lookup_ir(f: Foreign[Audio], azimuth_deg: f32, elevation_deg: f32,
+    mut stereo_ir_out: Bytes) -> Result[u64, Error] {
+    count(native.hrtf_lookup_ir(f, azimuth_deg, elevation_deg, mut stereo_ir_out))
+}
