@@ -1,5 +1,6 @@
 name: Package laws
 on:
+  pull_request:
   schedule:
     - cron: '41 5 * * *'
   push:
@@ -20,6 +21,9 @@ env:
   HIRSEL_DARWIN_SHA256: '8ef8badb87fcbd9a9ce2cd600b29cd62647de96be5b6a88982ff2080cb35c188'
 
 jobs:
+  released-toolchain:
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
