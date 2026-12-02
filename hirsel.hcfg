@@ -20,16 +20,19 @@ pkg_v1.Package(
     foreign: Some([
         ("native", Native(
             symbols: "hma_",
+            thread: Some(Any),
             archives: [
                 ArchiveFile(
                     target: "x86_64-unknown-linux-gnu",
                     file: "native/x86_64-unknown-linux-gnu/libhirsel_miniaudio.a",
-                    sha256: "8ba3286fa08a1404fdfc2cd068c169917e3e972381890a1ca17bdff3e6c4a517",
+                    sha256: "3d8a478cad923c202564dccd2e9628233f2782be197a988c70160b95ec20f416",
+                    system: None,
                 ),
                 ArchiveFile(
                     target: "aarch64-apple-darwin",
                     file: "native/aarch64-apple-darwin/libhirsel_miniaudio.a",
-                    sha256: "425d4ebaa00ada38c2017d26f63732db02e57f2558835d8c25a7ac579f810c56",
+                    sha256: "12fce3dc893761cf7f5d01da5da2edd6030b5413967116a246b55c431f4d1028",
+                    system: None,
                 ),
             ],
         )),

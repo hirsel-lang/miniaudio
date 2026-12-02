@@ -18,6 +18,16 @@ Native `miniaudio` 48 kHz audio device bridge, 3D spatial mixer, MIT Media Lab K
   - Runtime dynamic loading: `MA_NO_RUNTIME_LINKING` (FFI-3 forbids `dlopen`/`dlsym`).
 - **Zero Hirsel callbacks:** The miniaudio `dataCallback` runs strictly inside the C archive, touching only archive-owned `ma_pcm_rb` SPSC rings and atomics. Hirsel pushes playback PCM and pulls capture PCM synchronously.
 
+## Native threads in the shipped archives
+
+`device_create` starts miniaudio's null-device timer and device worker. The timer
+handles lifecycle operations through miniaudio events and a semaphore. The worker
+waits on device events and runs `hma_audio_callback` with miniaudio's buffers.
+The worker and foreign calls share archive-owned single-producer, single-consumer
+PCM rings and atomic counters. The callback never touches a Hirsel loan.
+`device_destroy` calls `ma_device_uninit`, which joins both threads before the
+wrapper frees the rings and device.
+
 ## Testing
 
 ```sh
