@@ -6,19 +6,11 @@ fn zero_bytes(size: u64) -> Bytes {
     b
 }
 
-fn push_f32_le(mut b: Bytes, sample: f32) {
-    let bits: u32 = float.to_bits32(sample)
-    list.push(mut b, int.truncate(bits & 0xff))
-    list.push(mut b, int.truncate((bits >> 8) & 0xff))
-    list.push(mut b, int.truncate((bits >> 16) & 0xff))
-    list.push(mut b, int.truncate((bits >> 24) & 0xff))
-}
-
 fn pack_f32_le(samples: List[f32]) -> Bytes {
     let n = list.len(samples)
     let mut out: Bytes = list.with_capacity(n * 4)
     for i in 0u64 .. n {
-        push_f32_le(mut out, samples[i])
+        std.codec.put_f32(mut out, samples[i])
     }
     out
 }

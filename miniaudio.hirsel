@@ -91,15 +91,8 @@ fn count(rc: i32) -> Result[u64, Error] {
     }
 }
 
-fn err_buffer() -> Bytes {
-    let mut b: Bytes = list.with_capacity(4)
-    list.fill(mut b, 4, 0)
-    b
-}
-
 fn read_err_code(b: Bytes) -> Error {
-    let raw: u32 = list.word_le(b, 0)
-    let code: i32 = int.truncate(raw)
+    let code: i32 = list.word_le(b, 0)
     if code < 0 {
         error_from_code(code)
     } else {
@@ -115,7 +108,7 @@ pub fn open_device(f: Foreign[Audio], mode: DeviceMode, channels: u64, ring_fram
     if (channels != 1 && channels != 2) || ring_frames < 64 {
         return Error(BadArg)
     }
-    let mut err = err_buffer()
+    let mut err = b"\x00\x00\x00\x00"
     let null_flag: u32 = if use_null_backend {
         1
     } else {
@@ -182,7 +175,7 @@ pub fn create_mixer(f: Foreign[Audio], max_voices: u64) -> Result[Mixer, Error] 
     if max_voices == 0 || max_voices > 4096 {
         return Error(BadArg)
     }
-    let mut err = err_buffer()
+    let mut err = b"\x00\x00\x00\x00"
     match native.mixer_create(f, int.narrow(max_voices), mut err) {
         None => Error(read_err_code(err)),
         Some(p) => match Mixer(f: f, p: p, max_voices: max_voices) {
