@@ -2,11 +2,13 @@ pkg_v1.Package(
     name: "hirsel.ai/miniaudio",
     version: "1.0.0",
     min_hirsel: "0.4.4",
-    description: Some("Native miniaudio 48 kHz audio device bridge, 3D spatializer, MIT KEMAR HRTF convolver, and occlusion/reverb DSP hooks."),
+    description: Some("Replayable spatial audio DSP and KEMAR HRTF, with native 48 kHz playback and capture."),
     charge: ChargeV1,
     sources: [
         ("miniaudio.hirsel", "miniaudio"),
         ("native.hirsel", "native"),
+        ("dsp.hirsel", "dsp"),
+        ("kemar.hirsel", "kemar"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
@@ -25,14 +27,14 @@ pkg_v1.Package(
                 ArchiveFile(
                     target: "x86_64-unknown-linux-gnu",
                     file: "native/x86_64-unknown-linux-gnu/libhirsel_miniaudio.a",
-                    sha256: "3d8a478cad923c202564dccd2e9628233f2782be197a988c70160b95ec20f416",
-                    system: None,
+                    sha256: "9c39d795b145fcc49f307077b09d21f13bfd78e35044d8f90f8d2af9f1d02aea",
+                    system: Some(["pipewire-0.3"]),
                 ),
                 ArchiveFile(
                     target: "aarch64-apple-darwin",
                     file: "native/aarch64-apple-darwin/libhirsel_miniaudio.a",
-                    sha256: "12fce3dc893761cf7f5d01da5da2edd6030b5413967116a246b55c431f4d1028",
-                    system: None,
+                    sha256: "e46e5d6009ff735d1ee61e652d0a0186d533e37a12776b66d5015dfb6a5c33d2",
+                    system: Some(["CoreAudio", "AudioToolbox"]),
                 ),
             ],
         )),

@@ -1,0 +1,219 @@
+pub opaque type LowPass {
+    b0: f32,
+    b1: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    bypass: bool,
+}
+
+pub fn low_pass() -> LowPass {
+    LowPass(b0: 1.0, b1: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0, bypass: true)
+}
+
+pub fn occlude(mut lp: LowPass, thickness: f32) -> f32 {
+    let hz = if float.gt(thickness, 0.0f32) {
+        std.float.max_f32(300.0, 20000.0 * std.float.exp_f32(0.0 - 0.85 * thickness))
+    } else {
+        20000.0f32
+    }
+    lp.bypass = float.ge(hz, 19999.0)
+    if lp.bypass {
+        return hz
+    }
+    // RBJ second-order Butterworth low-pass with Q = 1/sqrt(2).
+    let angle = 2.0 * std.float.PI_F32 * hz / 48000.0
+    let (sin, cos) = std.float.sin_cos_f32(angle)
+    let alpha = sin * 0.7071067811865475244
+    let scale = 1.0 / (1.0 + alpha)
+    lp.b0 = (1.0 - cos) * 0.5 * scale
+    lp.b1 = (1.0 - cos) * scale
+    lp.a1 = (0.0 - 2.0 * cos) * scale
+    lp.a2 = (1.0 - alpha) * scale
+    hz
+}
+
+pub fn filter(mut lp: LowPass, input: f32) -> f32 {
+    if lp.bypass {
+        return input
+    }
+    let out = lp.b0 * input + lp.z1
+    lp.z1 = lp.b1 * input - lp.a1 * out + lp.z2
+    lp.z2 = lp.b0 * input - lp.a2 * out
+    out
+}
+
+pub fn silence(n: u64) -> List[f32] {
+    let mut samples: List[f32] = list.with_capacity(n)
+    list.fill(mut samples, n, 0.0f32)
+    samples
+}
+
+type Delay {
+    samples: List[f32],
+    cursor: u64,
+    feedback: f32,
+    damped: f32,
+}
+
+pub opaque type Reverb {
+    left: List[Delay],
+    right: List[Delay],
+    send: f32,
+}
+
+fn delays(lengths: Inline[u64, 6]) -> List[Delay] {
+    let mut out: List[Delay] = list.with_capacity(6)
+    for i in 0u64 .. 6u64 {
+        list.push(mut out, Delay(samples: silence(lengths[i]), cursor: 0, feedback: 0.0,
+            damped: 0.0))
+    }
+    out
+}
+
+pub fn reverb() -> Reverb {
+    let mut rev = Reverb(left: delays([1116, 1188, 1277, 1356, 556, 441]), right: delays([1139,
+        1211, 1300, 1379, 579, 464]), send: 0.0)
+    set_reverb(mut rev, 0.0, 0.5)
+    rev
+}
+
+fn feedback(line: Delay, decay: f32) -> f32 {
+    let frames: f32 = float.from_int(list.len(line.samples))
+    std.float.min_f32(0.96, std.float.exp_f32(0.0 - 6.907755279 * frames / 48000.0 / decay))
+}
+
+pub fn set_reverb(mut rev: Reverb, send: f32, decay: f32) {
+    rev.send = std.float.min_f32(1.0, std.float.max_f32(0.0, send))
+    let sec = std.float.min_f32(8.0, std.float.max_f32(0.05, decay))
+    for i in 0u64 .. 4u64 {
+        rev.left[i].feedback = feedback(rev.left[i], sec)
+        rev.right[i].feedback = feedback(rev.right[i], sec)
+    }
+}
+
+fn delay(mut line: Delay, input: f32, comb: bool) -> f32 {
+    let i = line.cursor
+    let previous = line.samples[i]
+    if comb {
+        line.damped = previous * 0.8 + line.damped * 0.2
+        line.samples[i] = input + line.damped * line.feedback
+    } else {
+        line.samples[i] = input + previous * 0.5
+    }
+    line.cursor = (i + 1) % list.len(line.samples)
+    if comb {
+        previous
+    } else {
+        previous - input
+    }
+}
+
+fn wet(mut lines: List[Delay], input: f32) -> f32 {
+    let mut out = 0.0f32
+    for i in 0u64 .. 4u64 {
+        out = out + delay(mut lines[i], input, true)
+    }
+    for i in 4u64 .. 6u64 {
+        out = delay(mut lines[i], out, false)
+    }
+    out
+}
+
+pub fn reverb_enabled(rev: Reverb) -> bool {
+    float.gt(rev.send, 0.0)
+}
+
+pub fn apply_reverb(mut rev: Reverb, left: f32, right: f32) -> (f32, f32) {
+    let mono = (left + right) * 0.25
+    let wet_l = wet(mut rev.left, mono)
+    let wet_r = wet(mut rev.right, mono)
+    (left + wet_l * rev.send, right + wet_r * rev.send)
+}
+
+pub const TAPS: u64 = 128
+
+pub fn direction(azimuth: f32, elevation: f32) -> (u64, bool) {
+    let az = std.float.rem_euclid_f32(azimuth, 360.0)
+    let swap = float.gt(az, 180.0)
+    let folded = if swap {
+        360.0 - az
+    } else {
+        az
+    }
+    let rows = bytebuf.as_bytes(kemar.ROW_INDEX)
+    let angles = bytebuf.as_bytes(kemar.AZIMUTHS)
+    let mut row = 0u64
+    let mut row_dist = 1000.0f32
+    let el = std.float.clamp_f32(elevation, -40.0, 90.0)
+    for i in 0u64 .. (list.len(rows) / 6) {
+        let measured: i16 = list.word_le(rows, i * 6)
+        let angle: f32 = float.from_int(measured)
+        let dist = float.abs(el - angle)
+        if float.lt(dist, row_dist) {
+            row = i
+            row_dist = dist
+        }
+    }
+    let start: u16 = list.word_le(rows, row * 6 + 2)
+    let count: u16 = list.word_le(rows, row * 6 + 4)
+    let first: u64 = int.widen(start)
+    let end: u64 = first + int.widen(count)
+    let mut selected = first
+    let mut az_dist = 1000.0f32
+    for i in first .. end {
+        let measured: u16 = list.word_le(angles, i * 2)
+        let angle: f32 = float.from_int(measured)
+        let dist = float.abs(folded - angle)
+        if float.lt(dist, az_dist) {
+            selected = i
+            az_dist = dist
+        }
+    }
+    (selected, swap)
+}
+
+pub fn tap(row: u64, sample: u64, swap: bool) -> (f32, f32) {
+    let data = bytebuf.as_bytes(kemar.IMPULSES)
+    let offset = (row * TAPS + sample) * 4
+    let l: i16 = list.word_le(data, offset)
+    let r: i16 = list.word_le(data, offset + 2)
+    let left: f32 = float.from_int(l)
+    let right: f32 = float.from_int(r)
+    let scale = 1.0f32 / 32768.0
+    if swap {
+        (right * scale, left * scale)
+    } else {
+        (left * scale, right * scale)
+    }
+}
+
+pub opaque type Fir {
+    history: List[f32],
+    cursor: u64,
+}
+
+pub fn fir() -> Fir {
+    Fir(history: silence(TAPS), cursor: 0)
+}
+
+pub fn clear_fir(mut state: Fir) {
+    list.fill_slice(mut state.history, 0, TAPS, 0.0f32)
+    state.cursor = 0
+}
+
+pub fn convolve(mut state: Fir, samples: List[(f32, f32)], input: f32) -> (f32, f32) {
+    let i = state.cursor
+    state.history[i] = input
+    let mut left = 0.0f32
+    let mut right = 0.0f32
+    for k in 0u64 .. TAPS {
+        let (l, r) = samples[k]
+        let previous = state.history[(i + TAPS - k) % TAPS]
+        left = left + previous * l
+        right = right + previous * r
+    }
+    state.cursor = (i + 1) % TAPS
+    (left, right)
+}

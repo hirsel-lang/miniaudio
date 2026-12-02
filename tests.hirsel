@@ -34,7 +34,8 @@ fn abs_f64(x: f64) -> f64 {
 /// Catches: broken SPSC ring indexing, lost/reordered frames below capacity, or
 /// uncounted overruns when pushing above ring capacity into the null backend.
 @test
-fn law_ring_round_trip_without_device(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] {
+fn law_ring_round_trip_without_device(f: Foreign[miniaudio.Audio]) -> Result[(),
+    miniaudio.Error] waits {
     let ring_frames: u64 = 256
     let channels: u64 = 2
     let mut dev = miniaudio.open_device(f, Playback, channels, ring_frames, true)?
@@ -96,9 +97,8 @@ fn law_ring_round_trip_without_device(f: Foreign[miniaudio.Audio]) -> Result[(),
 /// Catches: wrong listener basis, handedness flip, broken channel panning, or
 /// distance attenuation diverging from miniaudio's spatializer formula.
 @test
-fn law_spatializer_right_channel_oracle(f: Foreign[miniaudio.Audio]) -> Result[(),
-    miniaudio.Error] {
-    let mut mixer = miniaudio.create_mixer(f, 4)?
+fn law_spatializer_right_channel_oracle() -> Result[(), miniaudio.Error] {
+    let mut mixer = miniaudio.create_mixer(4)?
     // Listener at origin facing -Z (right-handed).
     miniaudio.set_listener(mut mixer, miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
         miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32), miniaudio.Vec3(x: 0.0f32, y: 0.0f32,
@@ -134,9 +134,8 @@ fn law_spatializer_right_channel_oracle(f: Foreign[miniaudio.Audio]) -> Result[(
 /// Law 3 (Occlusion monotonicity): a thicker occluder never raises the low-pass cutoff.
 /// Catches: non-monotonic occlusion-to-cutoff curve or inverted filter mapping.
 @test
-fn law_occlusion_thicker_never_raises_cutoff(f: Foreign[miniaudio.Audio]) -> Result[(),
-    miniaudio.Error] {
-    let mut mixer = miniaudio.create_mixer(f, 2)?
+fn law_occlusion_thicker_never_raises_cutoff() -> Result[(), miniaudio.Error] {
+    let mut mixer = miniaudio.create_mixer(2)?
     let thicknesses =[0.0f32, 0.25f32, 0.5f32, 1.0f32, 2.0f32, 4.0f32, 8.0f32, 16.0f32]
     let mut prev_cutoff: f64 = 100000.0
     for i in 0u64 .. 8u64 {
@@ -152,13 +151,17 @@ fn law_occlusion_thicker_never_raises_cutoff(f: Foreign[miniaudio.Audio]) -> Res
     Ok(())
 }
 
+// MIT Media Lab KEMAR compact/elev0/H0e090a.dat, big-endian stereo PCM16.
+const RIGHT_IR: FrozenBytes =
+    b"\x00\x00\xfe\xb1\xff\xff\x02\x13\xff\xff\xfd\x66\xff\xff\x2b\x08\xff\xff\x37\xc2\xff\xff\xb0\x1e\xff\xff\xc8\x49\x00\x00\x30\x50\xff\xff\x19\x01\x00\x01\xfc\xdf\x00\x00\x4b\xf7\xff\xff\x4d\x8c\x00\x01\xd1\x1c\x00\x00\xe9\x84\xff\xff\x30\xb4\x00\x00\x06\xc5\xff\xfd\xda\x59\xff\xfe\xeb\xf5\xff\xfe\xdf\xd3\x00\x03\xdd\x96\x00\x01\x00\x55\xff\xfd\xf7\xee\x00\x05\xde\x24\x00\x11\xea\x8a\x00\x08\x0c\x2d\x00\x01\x06\xb0\x00\x0e\xfe\xfc\xff\xef\x11\xda\xff\xef\x14\xb5\x00\x8e\x09\x22\x02\x8c\x06\x5b\x02\x2d\x08\x8d\x01\x64\xfc\xb6\x04\x35\xf8\x38\x03\x24\xfa\xc6\x01\xfd\xf9\x5a\x03\xa4\xf3\x09\x02\x7f\xf0\xe4\x01\x7b\xf4\x09\x02\x45\xf5\xe7\x05\x86\xfc\xd4\x0d\xf5\x01\x56\x14\xce\x01\x79\x0e\x58\xff\x29\x02\xec\x01\x09\xff\x9d\x04\x4f\xfe\x3b\x04\x5a\xf8\x89\x04\x29\xf5\x47\x05\x71\xf5\x29\x03\xa1\xf4\x03\xff\xd2\xf5\x66\xff\xa1\xf8\xf4\x01\x42\xfb\x2b\xfe\xfa\xfc\xa1\xfc\x04\xff\x04\xfb\x96\x01\x94\xfa\x7f\x02\xd6\xf9\x4b\x03\xef\xfb\x3a\x04\xa8\xfe\xe8\x04\x01\xff\x1e\x02\xa6\xfe\x73\x02\x16\xff\x2d\x01\x69\x01\x11\xff\x4e\x01\x9a\xfd\xaa\x01\xdd\xfc\xfa\x03\x4a\xfc\x84\x03\x45\xfb\xc8\x01\x10\xfb\x69\xff\xdc\xfb\xfa\xff\xba\xfc\xcb\xfe\x98\xfe\x10\xfe\x86\xff\x22\x00\x03\xff\xe2\xff\x7d\x00\x7f\xfd\x98\x00\xc5\xfd\xd0\x00\xdc\xff\x05\x00\xa7\xff\x25\x00\x76\xff\x99\x00\x1e\x00\xfe\xff\xce\x00\x80\xff\x7f\xff\x69\xff\x24\xff\x9c\xff\x05\x00\x28\xfe\xbd\x00\x83\xfe\xa6\x01\x1c\xfe\xab\x00\xf6\xfe\xa8\xff\x97\xfe\xa0\xfe\x53\xfe\xd6\xfe\x82\xff\x51\xff\x3d\xff\x9d\xff\xc4\xff\xd3\xff\xe2\xff\xf2\xff\x52\x00\x0f\xfe\x3e\x00\x29\xfd\x94\x00\x25\xfe\xbc\xff\xf0\x00\x64\xff\xb7\x00\xd0\xff\xa7\xff\xdb\xff\x99\xff\x2b\xff\x7e\xfe\xdf\xff\x58\xff\x1c\xff\x3f\xff\xf3\xff\x5c\x00\x49\xff\x6d\xff\xe1\xff\x5d\xff\x1a\xff\x69\xfe\xa5\xff\x8c\xfe\xba\xff\xb6\xff\x52\xff\xca\x00\x02\xff\xcd\x00\x2e\xff\xb7\xff\xb8\xff\x9e\xff\x35\xff\xa3\xff\x68\xff\x98\x00\x54\xff\x8e\x00\xc1\xff\x82\x00\x82\xff\x7b\x00\x12\xff\x76\xff\x98\xff\x65\xff\x50\xff\x56\xff\xb8\xff\x3d\x00\x52\xff\x54\x00\x41\xff\x90\xff\xcc\xff\xc8\xff\x81\xff\xe6\xff\x64"
+
 /// Law 4 (HRTF impulse equals KEMAR IR): a unit impulse through the HRTF path
 /// equals the MIT Media Lab KEMAR impulse response for that direction.
 /// Catches: wrong KEMAR direction lookup, ear swap bug, or broken FIR
 /// convolution in the per-voice HRTF path.
 @test
-fn law_hrtf_impulse_equals_kemar_ir(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] {
-    let mut mixer = miniaudio.create_mixer(f, 2)?
+fn law_hrtf_impulse_equals_kemar_ir() -> Result[(), miniaudio.Error] {
+    let mut mixer = miniaudio.create_mixer(2)?
     // Listener at origin facing -Z; source directly to the right (+1, 0, 0) => az=90, el=0.
     miniaudio.set_listener(mut mixer, miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
         miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32), miniaudio.Vec3(x: 0.0f32, y: 0.0f32,
@@ -179,15 +182,22 @@ fn law_hrtf_impulse_equals_kemar_ir(f: Foreign[miniaudio.Audio]) -> Result[(), m
     let got = miniaudio.render_voice(mut mixer, 0, impulse_bytes, mut rendered_ir)?
     assert(got == taps)
     let mut expected_ir = zero_bytes(taps * 2 * 4)
-    let ir_got = miniaudio.hrtf_lookup_ir(f, 90.0f32, 0.0f32, mut expected_ir)?
+    let ir_got = miniaudio.hrtf_lookup_ir(90.0f32, 0.0f32, mut expected_ir)?
     assert(ir_got == taps)
+    let golden = bytebuf.as_bytes(RIGHT_IR)
     let mut energy_l: f64 = 0.0
     let mut energy_r: f64 = 0.0
     for k in 0u64 .. taps {
         let got_l = float.widen(read_f32_le(rendered_ir, k * 2))
         let got_r = float.widen(read_f32_le(rendered_ir, k * 2 + 1))
-        let exp_l = float.widen(read_f32_le(expected_ir, k * 2))
-        let exp_r = float.widen(read_f32_le(expected_ir, k * 2 + 1))
+        let pcm_l: i16 = list.word_be(golden, k * 4)
+        let pcm_r: i16 = list.word_be(golden, k * 4 + 2)
+        let left: f64 = float.from_int(pcm_l)
+        let right: f64 = float.from_int(pcm_r)
+        let exp_l = left / 32768.0
+        let exp_r = right / 32768.0
+        assert(float.eq(float.widen(read_f32_le(expected_ir, k * 2)), exp_l))
+        assert(float.eq(float.widen(read_f32_le(expected_ir, k * 2 + 1)), exp_r))
         assert(float.lt(abs_f64(got_l - exp_l), 1e-6))
         assert(float.lt(abs_f64(got_r - exp_r), 1e-6))
         energy_l = energy_l + got_l * got_l
@@ -195,5 +205,41 @@ fn law_hrtf_impulse_equals_kemar_ir(f: Foreign[miniaudio.Audio]) -> Result[(), m
     }
     // Source at +90 deg (right) must have stronger right-ear KEMAR energy than left.
     assert(float.lt(energy_l, energy_r))
+    Ok(())
+}
+
+/// The first reflections cross processing blocks at independent left and right comb delays.
+@test
+fn law_reverb_retains_history_across_blocks() -> Result[(), miniaudio.Error] {
+    let mut mixer = miniaudio.create_mixer(1)?
+    miniaudio.set_reverb(mut mixer, 1.0, 0.5)?
+    let mut first = zero_bytes(1000 * 8)
+    list.set_word_le(mut first, 0, float.to_bits32(1.0))
+    let frames = miniaudio.apply_reverb(mut mixer, mut first)?
+    assert(frames == 1000)
+    assert(float.eq(read_f32_le(first, 0), 1.0))
+    assert(float.eq(read_f32_le(first, 1), 0.0))
+    let mut tail = zero_bytes(200 * 8)
+    let _ = miniaudio.apply_reverb(mut mixer, mut tail)?
+    for i in 0u64 .. 116u64 {
+        assert(float.eq(read_f32_le(tail, i * 2), 0.0))
+    }
+    for i in 0u64 .. 139u64 {
+        assert(float.eq(read_f32_le(tail, i * 2 + 1), 0.0))
+    }
+    assert(float.eq(read_f32_le(tail, 116 * 2), 0.25))
+    assert(float.eq(read_f32_le(tail, 139 * 2 + 1), 0.25))
+    Ok(())
+}
+
+@test
+fn law_doppler_uses_radial_velocity() -> Result[(), miniaudio.Error] {
+    let mut mixer = miniaudio.create_mixer(1)?
+    let p = miniaudio.Vec3(x: 10.0, y: 0.0, z: 0.0)
+    let approaching = miniaudio.Vec3(x: -10.0, y: 120.0, z: 0.0)
+    miniaudio.set_voice_spatial(mut mixer, 0, p, approaching, 1.0, 100.0, 1.0, 1.0, NoAttenuation,
+        0)?
+    let ratio = float.widen(miniaudio.doppler_pitch(mixer, 0)?)
+    assert(float.lt(abs_f64(ratio - 343.3 / 333.3), 1e-6))
     Ok(())
 }
