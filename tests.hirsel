@@ -101,8 +101,8 @@ fn law_spatializer_right_channel_oracle() -> Result[(), miniaudio.Error] {
     let mut mixer = miniaudio.create_mixer(4)?
     // Listener at origin facing -Z (right-handed).
     miniaudio.set_listener(mut mixer, miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
-        miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32), miniaudio.Vec3(x: 0.0f32, y: 0.0f32,
-        z: 0.0f32))?
+        miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32),
+        miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32))?
     // Source at (+3, 0, -4): distance = 5.0, unitPos = (+0.6, 0, -0.8).
     // Inverse attenuation (min_dist=1, rolloff=1): gain = 1 / 5 = 0.2.
     // Stereo speaker directions: L = (-1, 0, 0), R = (+1, 0, 0), dMin = 0.0.
@@ -136,7 +136,7 @@ fn law_spatializer_right_channel_oracle() -> Result[(), miniaudio.Error] {
 @test
 fn law_occlusion_thicker_never_raises_cutoff() -> Result[(), miniaudio.Error] {
     let mut mixer = miniaudio.create_mixer(2)?
-    let thicknesses =[0.0f32, 0.25f32, 0.5f32, 1.0f32, 2.0f32, 4.0f32, 8.0f32, 16.0f32]
+    let thicknesses = [0.0f32, 0.25f32, 0.5f32, 1.0f32, 2.0f32, 4.0f32, 8.0f32, 16.0f32]
     let mut prev_cutoff: f64 = 100000.0
     for i in 0u64 .. 8u64 {
         let cutoff = float.widen(miniaudio.set_voice_occlusion(mut mixer, 0, thicknesses[i])?)
@@ -164,8 +164,8 @@ fn law_hrtf_impulse_equals_kemar_ir() -> Result[(), miniaudio.Error] {
     let mut mixer = miniaudio.create_mixer(2)?
     // Listener at origin facing -Z; source directly to the right (+1, 0, 0) => az=90, el=0.
     miniaudio.set_listener(mut mixer, miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
-        miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32), miniaudio.Vec3(x: 0.0f32, y: 0.0f32,
-        z: 0.0f32))?
+        miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32),
+        miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32))?
     miniaudio.set_voice_spatial(mut mixer, 0, miniaudio.Vec3(x: 1.0f32, y: 0.0f32, z: 0.0f32),
         miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32), 1.0f32, 100.0f32, 1.0f32, 0.0f32,
         NoAttenuation, 0)?
@@ -241,5 +241,92 @@ fn law_doppler_uses_radial_velocity() -> Result[(), miniaudio.Error] {
         0)?
     let ratio = float.widen(miniaudio.doppler_pitch(mixer, 0)?)
     assert(float.lt(abs_f64(ratio - 343.3 / 333.3), 1e-6))
+    Ok(())
+}
+
+/// Law 7 (Zero-alloc HRTF `mix_add`): repeated HRTF `mix_add` calls with
+/// azimuth, ear-swap, and elevation changes allocate zero bytes (`bound bytes 0`)
+/// and accumulate the exact MIT KEMAR binaural impulse responses.
+/// Catches: per-call KEMAR tap allocation in `mix_add`/`render_voice`, stale tap
+/// scratch across direction changes, or broken additive accumulation.
+@test
+fn law_mix_add_hrtf_zero_alloc() -> Result[(), miniaudio.Error] {
+    let mut mixer = miniaudio.create_mixer(2)?
+    let zero_v = miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32)
+    miniaudio.set_listener(mut mixer, zero_v, miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32),
+        zero_v)?
+    miniaudio.set_voice_flags(mut mixer, 0, true, true, 1.0f32)?
+    miniaudio.set_voice_flags(mut mixer, 1, true, true, 1.0f32)?
+    let _ = miniaudio.set_voice_occlusion(mut mixer, 0, 0.0f32)?
+    let _ = miniaudio.set_voice_occlusion(mut mixer, 1, 0.0f32)?
+    let taps = miniaudio.HRTF_TAPS
+    let mut impulse: List[f32] = list.with_capacity(taps)
+    list.push(mut impulse, 1.0f32)
+    for _ in 1u64 .. taps {
+        list.push(mut impulse, 0.0f32)
+    }
+    let impulse_bytes = pack_f32_le(impulse)
+    let mut accum_right = zero_bytes(taps * 2 * 4)
+    let mut accum_left = zero_bytes(taps * 2 * 4)
+    let mut ir_right = zero_bytes(taps * 2 * 4)
+    let mut ir_left = zero_bytes(taps * 2 * 4)
+    let mut ir_elev = zero_bytes(taps * 2 * 4)
+    let _ = miniaudio.hrtf_lookup_ir(90.0f32, 0.0f32, mut ir_right)?
+    let _ = miniaudio.hrtf_lookup_ir(-90.0f32, 0.0f32, mut ir_left)?
+    let _ = miniaudio.hrtf_lookup_ir(90.0f32, 45.0f32, mut ir_elev)?
+    let bound_res = bound bytes 0 {
+        let mut total: u64 = 0
+        // 1. Right (+90 deg azimuth, 0 deg elevation, unswapped).
+        let _ = result.unwrap(miniaudio.set_voice_spatial(mut mixer, 0,
+            miniaudio.Vec3(x: 1.0f32, y: 0.0f32, z: 0.0f32), zero_v, 1.0f32, 100.0f32, 1.0f32,
+            0.0f32, NoAttenuation, 0))
+        total = total + result.unwrap(
+            miniaudio.mix_add(mut mixer, 0, impulse_bytes, mut accum_right))
+        // 2. Left (-90 deg azimuth, 0 deg elevation, ear-swapped).
+        let _ = result.unwrap(miniaudio.set_voice_spatial(mut mixer, 1,
+            miniaudio.Vec3(x: -1.0f32, y: 0.0f32, z: 0.0f32), zero_v, 1.0f32, 100.0f32, 1.0f32,
+            0.0f32, NoAttenuation, 0))
+        total = total + result.unwrap(
+            miniaudio.mix_add(mut mixer, 1, impulse_bytes, mut accum_left))
+        // 3. Elevated right (+90 deg azimuth, +45 deg elevation) accumulated onto accum_right.
+        let _ = result.unwrap(miniaudio.set_voice_spatial(mut mixer, 0,
+            miniaudio.Vec3(x: 1.0f32, y: 1.0f32, z: 0.0f32), zero_v, 1.0f32, 100.0f32, 1.0f32,
+            0.0f32, NoAttenuation, 0))
+        total = total + result.unwrap(
+            miniaudio.mix_add(mut mixer, 0, impulse_bytes, mut accum_right))
+        total
+    }
+    assert(result.unwrap(bound_res) == taps * 3)
+    let mut left_e_l: f64 = 0.0
+    let mut left_e_r: f64 = 0.0
+    let mut right_e_l: f64 = 0.0
+    let mut right_e_r: f64 = 0.0
+    let mut elev_diff: f64 = 0.0
+    for k in 0u64 .. taps {
+        let al_l = float.widen(read_f32_le(accum_left, k * 2))
+        let al_r = float.widen(read_f32_le(accum_left, k * 2 + 1))
+        let exp_l_l = float.widen(read_f32_le(ir_left, k * 2))
+        let exp_l_r = float.widen(read_f32_le(ir_left, k * 2 + 1))
+        assert(float.lt(abs_f64(al_l - exp_l_l), 1e-6))
+        assert(float.lt(abs_f64(al_r - exp_l_r), 1e-6))
+        left_e_l = left_e_l + al_l * al_l
+        left_e_r = left_e_r + al_r * al_r
+        let ar_l = float.widen(read_f32_le(accum_right, k * 2))
+        let ar_r = float.widen(read_f32_le(accum_right, k * 2 + 1))
+        let r0_l = float.widen(read_f32_le(ir_right, k * 2))
+        let r0_r = float.widen(read_f32_le(ir_right, k * 2 + 1))
+        let el_l = float.widen(read_f32_le(ir_elev, k * 2))
+        let el_r = float.widen(read_f32_le(ir_elev, k * 2 + 1))
+        assert(float.lt(abs_f64(ar_l - (r0_l + el_l)), 1e-6))
+        assert(float.lt(abs_f64(ar_r - (r0_r + el_r)), 1e-6))
+        right_e_l = right_e_l + ar_l * ar_l
+        right_e_r = right_e_r + ar_r * ar_r
+        elev_diff = elev_diff + abs_f64(r0_r - el_r)
+    }
+    assert(float.gt(left_e_l, 0.0))
+    assert(float.lt(left_e_r, left_e_l))
+    assert(float.gt(right_e_r, 0.0))
+    assert(float.lt(right_e_l, right_e_r))
+    assert(float.gt(elev_diff, 1e-3))
     Ok(())
 }

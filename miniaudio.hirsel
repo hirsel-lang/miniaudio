@@ -179,25 +179,27 @@ pub opaque type Mixer {
     direction: Vec3,
     voices: List[Voice],
     reverb: dsp.Reverb,
+    hrtf: dsp.HrtfTable,
+    hrtf_taps: List[(f32, f32)],
 }
 
-fn zero() -> Vec3 {
+fn zero() -> Vec3 noalloc {
     Vec3(x: 0.0, y: 0.0, z: 0.0)
 }
 
-fn forward() -> Vec3 {
+fn forward() -> Vec3 noalloc {
     Vec3(x: 0.0, y: 0.0, z: -1.0)
 }
 
-fn dot(a: Vec3, b: Vec3) -> f32 {
+fn dot(a: Vec3, b: Vec3) -> f32 noalloc {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
+fn cross(a: Vec3, b: Vec3) -> Vec3 noalloc {
     Vec3(x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x)
 }
 
-fn unit(v: Vec3, fallback: Vec3) -> Vec3 {
+fn unit(v: Vec3, fallback: Vec3) -> Vec3 noalloc {
     let n = float.sqrt(dot(v, v))
     if float.gt(n, 1e-6) {
         Vec3(x: v.x / n, y: v.y / n, z: v.z / n)
@@ -219,28 +221,30 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
             target_r: 0.0, initialized: false, active: false, use_hrtf: false, lp: dsp.low_pass(),
             fir: dsp.fir()))
     }
+    let mut hrtf_taps: List[(f32, f32)] = list.with_capacity(HRTF_TAPS)
+    list.fill(mut hrtf_taps, HRTF_TAPS, (0.0f32, 0.0f32))
     Ok(Mixer(position: zero(), velocity: zero(), direction: forward(), voices: take voices,
-        reverb: dsp.reverb()))
+        reverb: dsp.reverb(), hrtf: dsp.hrtf_table(), hrtf_taps: take hrtf_taps))
 }
 
 pub fn destroy_mixer(take mixer: Mixer) {}
 
 pub fn set_listener(mut mixer: Mixer, position: Vec3, direction: Vec3, velocity: Vec3) -> Result[(),
-    Error] {
+    Error] noalloc {
     mixer.position = position
     mixer.velocity = velocity
     mixer.direction = unit(direction, forward())
     Ok(())
 }
 
-pub fn set_reverb(mut mixer: Mixer, send: f32, decay_sec: f32) -> Result[(), Error] {
+pub fn set_reverb(mut mixer: Mixer, send: f32, decay_sec: f32) -> Result[(), Error] noalloc {
     dsp.set_reverb(mut mixer.reverb, send, decay_sec)
     Ok(())
 }
 
 pub fn set_voice_spatial(mut mixer: Mixer, voice_id: u64, position: Vec3, velocity: Vec3,
     min_dist: f32, max_dist: f32, rolloff: f32, doppler_factor: f32, attenuation: AttenuationModel,
-    gain_smooth_frames: u64) -> Result[(), Error] {
+    gain_smooth_frames: u64) -> Result[(), Error] noalloc {
     if voice_id >= list.len(mixer.voices) {
         return Error(OutOfRange)
     }
@@ -259,7 +263,7 @@ pub fn set_voice_spatial(mut mixer: Mixer, voice_id: u64, position: Vec3, veloci
 }
 
 pub fn set_voice_flags(mut mixer: Mixer, voice_id: u64, active: bool, use_hrtf: bool, gain: f32) ->
-    Result[(), Error] {
+    Result[(), Error] noalloc {
     if voice_id >= list.len(mixer.voices) {
         return Error(OutOfRange)
     }
@@ -272,14 +276,15 @@ pub fn set_voice_flags(mut mixer: Mixer, voice_id: u64, active: bool, use_hrtf: 
     Ok(())
 }
 
-pub fn set_voice_occlusion(mut mixer: Mixer, voice_id: u64, thickness: f32) -> Result[f32, Error] {
+pub fn set_voice_occlusion(mut mixer: Mixer, voice_id: u64, thickness: f32) -> Result[f32,
+    Error] noalloc {
     if voice_id >= list.len(mixer.voices) {
         return Error(OutOfRange)
     }
     Ok(dsp.occlude(mut mixer.voices[voice_id].lp, thickness))
 }
 
-fn distance_gain(v: Voice, distance: f32) -> f32 {
+fn distance_gain(v: Voice, distance: f32) -> f32 noalloc {
     let lo = v.min_dist
     let hi = v.max_dist
     let d = if float.gt(hi, lo) {
@@ -310,17 +315,17 @@ fn distance_gain(v: Voice, distance: f32) -> f32 {
     }
 }
 
-fn local_offset(m: Mixer, v: Voice) -> Vec3 {
+fn local_offset(m: Mixer, v: Voice) -> Vec3 noalloc {
     let delta = Vec3(x: v.position.x - m.position.x, y: v.position.y - m.position.y,
         z: v.position.z - m.position.z)
-    let right = unit(Vec3(x: 0.0 - m.direction.z, y: 0.0, z: m.direction.x), Vec3(x: 1.0, y: 0.0,
-        z: 0.0))
+    let right = unit(Vec3(x: 0.0 - m.direction.z, y: 0.0, z: m.direction.x),
+        Vec3(x: 1.0, y: 0.0, z: 0.0))
     let up = cross(right, m.direction)
     Vec3(x: dot(delta, right), y: dot(delta, up), z: dot(delta, m.direction))
 }
 
 /// Computes the Doppler pitch ratio for a caller's resampler.
-pub fn doppler_pitch(mixer: Mixer, voice_id: u64) -> Result[f32, Error] {
+pub fn doppler_pitch(mixer: Mixer, voice_id: u64) -> Result[f32, Error] noalloc {
     if voice_id >= list.len(mixer.voices) {
         return Error(OutOfRange)
     }
@@ -344,7 +349,7 @@ pub fn doppler_pitch(mixer: Mixer, voice_id: u64) -> Result[f32, Error] {
     Ok((speed - listener) / (speed - source))
 }
 
-fn gains(mut v: Voice, left: f32, right: f32) {
+fn gains(mut v: Voice, left: f32, right: f32) noalloc {
     if !v.initialized || v.smooth_frames == 0 {
         v.current_l = left
         v.current_r = right
@@ -357,7 +362,7 @@ fn gains(mut v: Voice, left: f32, right: f32) {
     v.initialized = true
 }
 
-fn next_gain(mut v: Voice) -> (f32, f32) {
+fn next_gain(mut v: Voice) -> (f32, f32) noalloc {
     if v.remaining > 0 {
         let n: f32 = float.from_int(v.remaining)
         v.current_l = v.current_l + (v.target_l - v.current_l) / n
@@ -367,15 +372,16 @@ fn next_gain(mut v: Voice) -> (f32, f32) {
     (v.current_l, v.current_r)
 }
 
-fn read_pcm(src: Bytes, offset: u64) -> f32 {
+fn read_pcm(src: Bytes, offset: u64) -> f32 noalloc {
     float.from_bits32(list.word_le(src, offset))
 }
 
-fn write_pcm(mut dst: Bytes, offset: u64, value: f32) {
+fn write_pcm(mut dst: Bytes, offset: u64, value: f32) noalloc {
     list.set_word_le(mut dst, offset, float.to_bits32(value))
 }
 
-fn render(mut v: Voice, relative: Vec3, mono: Bytes, mut stereo: Bytes, frames: u64, add: bool) {
+fn render(mut v: Voice, hrtf: dsp.HrtfTable, mut impulse: List[(f32, f32)], relative: Vec3,
+    mono: Bytes, mut stereo: Bytes, frames: u64, add: bool) noalloc {
     if !v.active {
         if !add {
             for i in 0u64 .. frames * 2 {
@@ -386,7 +392,6 @@ fn render(mut v: Voice, relative: Vec3, mono: Bytes, mut stereo: Bytes, frames: 
     }
     let distance = float.sqrt(dot(relative, relative))
     let fade = distance_gain(v, distance)
-    let mut impulse: List[(f32, f32)] = list.new()
     if v.use_hrtf {
         let (az, el) = if float.gt(distance, 1e-6) {
             let horizontal = float.sqrt(relative.x * relative.x + relative.z * relative.z)
@@ -395,10 +400,9 @@ fn render(mut v: Voice, relative: Vec3, mono: Bytes, mut stereo: Bytes, frames: 
         } else {
             (0.0f32, 0.0f32)
         }
-        let (row, swap) = dsp.direction(az, el)
-        impulse = list.with_capacity(HRTF_TAPS)
+        let (row, swap) = dsp.direction_in(hrtf, az, el)
         for k in 0u64 .. HRTF_TAPS {
-            list.push(mut impulse, dsp.tap(row, k, swap))
+            impulse[k] = dsp.tap_in(hrtf, row, k, swap)
         }
     } else {
         let pan = if float.gt(distance, 1e-6) {
@@ -433,7 +437,7 @@ fn render(mut v: Voice, relative: Vec3, mono: Bytes, mut stereo: Bytes, frames: 
 }
 
 fn render_into(mut mixer: Mixer, voice_id: u64, mono: Bytes, mut stereo: Bytes, add: bool) ->
-    Result[u64, Error] {
+    Result[u64, Error] noalloc {
     if voice_id >= list.len(mixer.voices) {
         return Error(OutOfRange)
     }
@@ -444,22 +448,23 @@ fn render_into(mut mixer: Mixer, voice_id: u64, mono: Bytes, mut stereo: Bytes, 
     let frames = n / 4
     if frames > 0 {
         let pos = local_offset(mixer, mixer.voices[voice_id])
-        render(mut mixer.voices[voice_id], pos, mono, mut stereo, frames, add)
+        render(mut mixer.voices[voice_id], mixer.hrtf, mut mixer.hrtf_taps, pos, mono, mut stereo,
+            frames, add)
     }
     Ok(frames)
 }
 
 pub fn render_voice(mut mixer: Mixer, voice_id: u64, mono_in: Bytes, mut stereo_out: Bytes) ->
-    Result[u64, Error] {
+    Result[u64, Error] noalloc {
     render_into(mut mixer, voice_id, mono_in, mut stereo_out, false)
 }
 
 pub fn mix_add(mut mixer: Mixer, voice_id: u64, mono_in: Bytes, mut stereo_accum: Bytes) -> Result[
-    u64, Error] {
+    u64, Error] noalloc {
     render_into(mut mixer, voice_id, mono_in, mut stereo_accum, true)
 }
 
-pub fn apply_reverb(mut mixer: Mixer, mut stereo_io: Bytes) -> Result[u64, Error] {
+pub fn apply_reverb(mut mixer: Mixer, mut stereo_io: Bytes) -> Result[u64, Error] noalloc {
     let n = list.len(stereo_io)
     if n % 8 != 0 {
         return Error(BadArg)
@@ -470,8 +475,8 @@ pub fn apply_reverb(mut mixer: Mixer, mut stereo_io: Bytes) -> Result[u64, Error
     }
     for i in 0u64 .. frames {
         let offset = i * 8
-        let (l, r) = dsp.apply_reverb(mut mixer.reverb, read_pcm(stereo_io, offset), read_pcm(
-            stereo_io, offset + 4))
+        let (l, r) = dsp.apply_reverb(mut mixer.reverb, read_pcm(stereo_io, offset),
+            read_pcm(stereo_io, offset + 4))
         write_pcm(mut stereo_io, offset, l)
         write_pcm(mut stereo_io, offset + 4, r)
     }

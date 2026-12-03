@@ -8,11 +8,11 @@ pub opaque type LowPass {
     bypass: bool,
 }
 
-pub fn low_pass() -> LowPass {
+pub fn low_pass() -> LowPass noalloc {
     LowPass(b0: 1.0, b1: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0, bypass: true)
 }
 
-pub fn occlude(mut lp: LowPass, thickness: f32) -> f32 {
+pub fn occlude(mut lp: LowPass, thickness: f32) -> f32 noalloc {
     let hz = if float.gt(thickness, 0.0f32) {
         std.float.max_f32(300.0, 20000.0 * std.float.exp_f32(0.0 - 0.85 * thickness))
     } else {
@@ -34,7 +34,7 @@ pub fn occlude(mut lp: LowPass, thickness: f32) -> f32 {
     hz
 }
 
-pub fn filter(mut lp: LowPass, input: f32) -> f32 {
+pub fn filter(mut lp: LowPass, input: f32) -> f32 noalloc {
     if lp.bypass {
         return input
     }
@@ -66,8 +66,8 @@ pub opaque type Reverb {
 fn delays(lengths: Inline[u64, 6]) -> List[Delay] {
     let mut out: List[Delay] = list.with_capacity(6)
     for i in 0u64 .. 6u64 {
-        list.push(mut out, Delay(samples: silence(lengths[i]), cursor: 0, feedback: 0.0,
-            damped: 0.0))
+        list.push(mut out,
+            Delay(samples: silence(lengths[i]), cursor: 0, feedback: 0.0, damped: 0.0))
     }
     out
 }
@@ -79,12 +79,12 @@ pub fn reverb() -> Reverb {
     rev
 }
 
-fn feedback(line: Delay, decay: f32) -> f32 {
+fn feedback(line: Delay, decay: f32) -> f32 noalloc {
     let frames: f32 = float.from_int(list.len(line.samples))
     std.float.min_f32(0.96, std.float.exp_f32(0.0 - 6.907755279 * frames / 48000.0 / decay))
 }
 
-pub fn set_reverb(mut rev: Reverb, send: f32, decay: f32) {
+pub fn set_reverb(mut rev: Reverb, send: f32, decay: f32) noalloc {
     rev.send = std.float.min_f32(1.0, std.float.max_f32(0.0, send))
     let sec = std.float.min_f32(8.0, std.float.max_f32(0.05, decay))
     for i in 0u64 .. 4u64 {
@@ -93,7 +93,7 @@ pub fn set_reverb(mut rev: Reverb, send: f32, decay: f32) {
     }
 }
 
-fn delay(mut line: Delay, input: f32, comb: bool) -> f32 {
+fn delay(mut line: Delay, input: f32, comb: bool) -> f32 noalloc {
     let i = line.cursor
     let previous = line.samples[i]
     if comb {
@@ -110,7 +110,7 @@ fn delay(mut line: Delay, input: f32, comb: bool) -> f32 {
     }
 }
 
-fn wet(mut lines: List[Delay], input: f32) -> f32 {
+fn wet(mut lines: List[Delay], input: f32) -> f32 noalloc {
     let mut out = 0.0f32
     for i in 0u64 .. 4u64 {
         out = out + delay(mut lines[i], input, true)
@@ -121,11 +121,11 @@ fn wet(mut lines: List[Delay], input: f32) -> f32 {
     out
 }
 
-pub fn reverb_enabled(rev: Reverb) -> bool {
+pub fn reverb_enabled(rev: Reverb) -> bool noalloc {
     float.gt(rev.send, 0.0)
 }
 
-pub fn apply_reverb(mut rev: Reverb, left: f32, right: f32) -> (f32, f32) {
+pub fn apply_reverb(mut rev: Reverb, left: f32, right: f32) -> (f32, f32) noalloc {
     let mono = (left + right) * 0.25
     let wet_l = wet(mut rev.left, mono)
     let wet_r = wet(mut rev.right, mono)
@@ -134,7 +134,17 @@ pub fn apply_reverb(mut rev: Reverb, left: f32, right: f32) -> (f32, f32) {
 
 pub const TAPS: u64 = 128
 
-pub fn direction(azimuth: f32, elevation: f32) -> (u64, bool) {
+pub opaque type HrtfTable {
+    rows: FrozenBytes,
+    angles: FrozenBytes,
+    impulses: FrozenBytes,
+}
+
+pub fn hrtf_table() -> HrtfTable {
+    HrtfTable(rows: kemar.ROW_INDEX, angles: kemar.AZIMUTHS, impulses: kemar.IMPULSES)
+}
+
+pub fn direction_in(table: HrtfTable, azimuth: f32, elevation: f32) -> (u64, bool) noalloc {
     let az = std.float.rem_euclid_f32(azimuth, 360.0)
     let swap = float.gt(az, 180.0)
     let folded = if swap {
@@ -142,8 +152,8 @@ pub fn direction(azimuth: f32, elevation: f32) -> (u64, bool) {
     } else {
         az
     }
-    let rows = bytebuf.as_bytes(kemar.ROW_INDEX)
-    let angles = bytebuf.as_bytes(kemar.AZIMUTHS)
+    let rows = bytebuf.as_bytes(table.rows)
+    let angles = bytebuf.as_bytes(table.angles)
     let mut row = 0u64
     let mut row_dist = 1000.0f32
     let el = std.float.clamp_f32(elevation, -40.0, 90.0)
@@ -174,8 +184,8 @@ pub fn direction(azimuth: f32, elevation: f32) -> (u64, bool) {
     (selected, swap)
 }
 
-pub fn tap(row: u64, sample: u64, swap: bool) -> (f32, f32) {
-    let data = bytebuf.as_bytes(kemar.IMPULSES)
+pub fn tap_in(table: HrtfTable, row: u64, sample: u64, swap: bool) -> (f32, f32) noalloc {
+    let data = bytebuf.as_bytes(table.impulses)
     let offset = (row * TAPS + sample) * 4
     let l: i16 = list.word_le(data, offset)
     let r: i16 = list.word_le(data, offset + 2)
@@ -189,6 +199,14 @@ pub fn tap(row: u64, sample: u64, swap: bool) -> (f32, f32) {
     }
 }
 
+pub fn direction(azimuth: f32, elevation: f32) -> (u64, bool) {
+    direction_in(hrtf_table(), azimuth, elevation)
+}
+
+pub fn tap(row: u64, sample: u64, swap: bool) -> (f32, f32) {
+    tap_in(hrtf_table(), row, sample, swap)
+}
+
 pub opaque type Fir {
     history: List[f32],
     cursor: u64,
@@ -198,12 +216,12 @@ pub fn fir() -> Fir {
     Fir(history: silence(TAPS), cursor: 0)
 }
 
-pub fn clear_fir(mut state: Fir) {
+pub fn clear_fir(mut state: Fir) noalloc {
     list.fill_slice(mut state.history, 0, TAPS, 0.0f32)
     state.cursor = 0
 }
 
-pub fn convolve(mut state: Fir, samples: List[(f32, f32)], input: f32) -> (f32, f32) {
+pub fn convolve(mut state: Fir, samples: List[(f32, f32)], input: f32) -> (f32, f32) noalloc {
     let i = state.cursor
     state.history[i] = input
     let mut left = 0.0f32
