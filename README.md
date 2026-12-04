@@ -67,3 +67,48 @@ changes and Doppler pitch) as a compute module in Chrome and as a native
 program, and requires the two outputs to be byte-identical. A package that
 depends on miniaudio still declares `authority: [Foreign]`, even when it never
 opens a device.
+
+### Browser device
+
+`web/device.js` (with `web/worklet.js`) is the device target for browsers.
+`openDevice({ mode, channels, ringFrames })` takes the native arguments and
+refuses with the same `BadArg`. A device has `start`, `stop`, `close`,
+`pushPlayback`, `pullCapture` and `stats` with native units and semantics.
+`pushPlayback` accepts up to the free ring and counts the rest as playback
+overruns. A starved device plays silence and counts underrun frames. A short
+pull counts capture underruns. `callback_frames_total` counts device frames.
+Calls after `close` are `InvalidState`. Errors are `DeviceError`s with the
+miniaudio names.
+
+- **Transport.** The AudioContext runs at 48 kHz, so the browser resamples
+  only at the device boundary. Accepted frames go to the worklet in
+  transferable blocks from a fixed pool, over the node's MessagePort, with no
+  SharedArrayBuffer. Queued frames never exceed `ringFrames`. The worklet
+  drains 128-frame quanta without allocating and sends each drained block back
+  with the counters.
+- **Borrowing blocks.** `borrowPlayback()` lends a pooled block to fill in
+  place (an Opus decode, for example). `submitPlayback(block, frames)` queues
+  it under the same capacity rule and gives the block back to the pool.
+- **Browser-owned state.** The browser owns permission, latency and lifetime,
+  and the device reports them:
+  - `state` is `running`, `suspended` (started, but autoplay policy or an
+    interruption holds the context; the next pointer or key gesture resumes
+    it, and an `autoplay` event fires), `stopped` or `closed`.
+  - Only Capture and Duplex devices ask for the microphone, with echo
+    cancellation, noise suppression and gain control off. A denied Capture
+    open fails with `PermissionDenied`. A denied Duplex device keeps playing,
+    with `captureState` `denied`.
+  - `capturechange` reports a track that ended or was muted.
+  - `devicechange` reports input or output device changes.
+  - `latency()` returns the context's base and output latency.
+
+`web/test/run.sh` plays the mixer tape from the compute build through the
+device in headless Chrome and requires the recorded output to equal the native
+tape byte for byte. It also checks:
+- the refill bound with zero overruns;
+- `frames - underruns == accepted`;
+- underrun silence and counts;
+- borrow/submit;
+- the exact `ring_frames` bound on a stopped device;
+- capture of a 750 Hz fake microphone tone;
+- refused permission, autoplay suspension and resume on a gesture, and close.
