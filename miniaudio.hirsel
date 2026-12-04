@@ -276,6 +276,20 @@ pub fn set_voice_flags(mut mixer: Mixer, voice_id: u64, active: bool, use_hrtf: 
     Ok(())
 }
 
+/// Clears per-source DSP state before reusing a slot, even while the slot is active.
+/// Restores open-air occlusion and restarts gain smoothing from the next rendered gain.
+/// Keeps the slot's spatial settings and flags, and leaves the mixer's reverb tail intact.
+pub fn reset_voice(mut mixer: Mixer, voice_id: u64) -> Result[(), Error] noalloc {
+    if voice_id >= list.len(mixer.voices) {
+        return Error(OutOfRange)
+    }
+    dsp.clear_fir(mut mixer.voices[voice_id].fir)
+    mixer.voices[voice_id].lp = dsp.low_pass()
+    mixer.voices[voice_id].initialized = false
+    mixer.voices[voice_id].remaining = 0
+    Ok(())
+}
+
 pub fn set_voice_occlusion(mut mixer: Mixer, voice_id: u64, thickness: f32) -> Result[f32,
     Error] noalloc {
     if voice_id >= list.len(mixer.voices) {

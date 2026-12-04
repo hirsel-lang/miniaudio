@@ -330,3 +330,44 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), miniaudio.Error] {
     assert(float.gt(elev_diff, 1e-3))
     Ok(())
 }
+
+@test
+fn law_occupied_voice_reset_matches_fresh_slot() -> Result[(), miniaudio.Error] {
+    let mut mixer = miniaudio.create_mixer(2)?
+    let position = miniaudio.Vec3(x: 1.0, y: 0.0, z: 0.0)
+    let velocity = miniaudio.Vec3(x: 0.0, y: 0.0, z: 0.0)
+    let mono = pack_f32_le([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let silence = zero_bytes(4 * 4)
+    let mut old = zero_bytes(4 * 8)
+    let mut fresh = zero_bytes(4 * 8)
+    for voice in 0u64 .. 2u64 {
+        miniaudio.set_voice_spatial(mut mixer, voice, position, velocity, 1.0, 100.0, 1.0, 0.0,
+            NoAttenuation, 8)?
+        miniaudio.set_voice_flags(mut mixer, voice, true, true, 1.0)?
+    }
+    let _ = miniaudio.set_voice_occlusion(mut mixer, 0, 4.0)?
+    let _ = miniaudio.render_voice(mut mixer, 0, mono, mut old)?
+    miniaudio.set_voice_flags(mut mixer, 0, true, true, 0.5)?
+    let _ = miniaudio.render_voice(mut mixer, 0, silence, mut old)?
+    assert(old != fresh)
+    miniaudio.set_voice_flags(mut mixer, 1, true, true, 0.5)?
+    miniaudio.reset_voice(mut mixer, 0)?
+    let _ = miniaudio.render_voice(mut mixer, 0, silence, mut old)?
+    assert(old == fresh)
+    let _ = miniaudio.render_voice(mut mixer, 0, mono, mut old)?
+    let _ = miniaudio.render_voice(mut mixer, 1, mono, mut fresh)?
+    assert(old == fresh && fresh != zero_bytes(4 * 8))
+    // Applying a new occluder must also start from cleared filter delay state.
+    miniaudio.reset_voice(mut mixer, 0)?
+    miniaudio.reset_voice(mut mixer, 1)?
+    for voice in 0u64 .. 2u64 {
+        let _ = miniaudio.set_voice_occlusion(mut mixer, voice, 4.0)?
+    }
+    let _ = miniaudio.render_voice(mut mixer, 0, mono, mut old)?
+    let _ = miniaudio.render_voice(mut mixer, 1, mono, mut fresh)?
+    assert(old == fresh)
+    match miniaudio.reset_voice(mut mixer, 2) {
+        Error(OutOfRange) => Ok(()),
+        _ => Error(BadArg),
+    }
+}
