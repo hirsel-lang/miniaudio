@@ -1,0 +1,13 @@
+// Native arm of the tape: writes every block to tape.native in the granted directory.
+pub fn main(d: Dir) -> Result[(), String] waits {
+    let mut t = tape.init()
+    let mut all: Bytes = list.with_capacity(tape.BLOCKS * tape.BLOCK_BYTES)
+    for _ in 0u64 .. tape.BLOCKS {
+        let b = tape.block(mut t)
+        list.append(mut all, b)
+    }
+    match std.file.write(d, "tape.native", all) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("cannot write tape.native"),
+    }
+}

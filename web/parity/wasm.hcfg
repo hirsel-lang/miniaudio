@@ -1,0 +1,15 @@
+pkg_v1.Package(
+    name: "local/miniaudio_tape_wasm",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("tape.hirsel", "tape")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("miniaudio", Path(package: "hirsel.ai/miniaudio", major: 1, path: "..",
+            authority: [Foreign])),
+    ],
+    compute_state: Some("tape.Tape"),
+    compute_exports: Some(["tape.init", "tape.block"]),
+    compute: Some(Compute(memory_pages: 64u32)),
+)

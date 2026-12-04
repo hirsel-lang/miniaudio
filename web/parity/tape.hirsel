@@ -1,0 +1,166 @@
+// A fixed event tape over the shared mixer, in 960-frame blocks. The native
+// program and the browser compute module run this same code, and the parity
+// script requires byte-equal output.
+pub const BLOCK_FRAMES: u64 = 960
+
+pub const BLOCKS: u64 = 48
+
+pub const VOICES: u64 = 8
+
+/// Bytes per tape block: one stereo f32 block, then each voice's Doppler ratio.
+pub const BLOCK_BYTES: u64 = BLOCK_FRAMES * 8 + VOICES * 4
+
+pub type Tape {
+    mixer: miniaudio.Mixer,
+    mono: Bytes,
+    stereo: Bytes,
+    seed: u32,
+    block: u64,
+    failures: u64
+}
+
+pub fn init() -> Tape {
+    let mixer = match miniaudio.create_mixer(VOICES) {
+        Ok(take m) => take m,
+        Error(_) => fail("create_mixer refused the tape's voice count"),
+    }
+    let mut mono: Bytes = list.with_capacity(BLOCK_FRAMES * 4)
+    list.fill(mut mono, BLOCK_FRAMES * 4, 0)
+    let mut stereo: Bytes = list.with_capacity(BLOCK_FRAMES * 8)
+    list.fill(mut stereo, BLOCK_FRAMES * 8, 0)
+    Tape(mixer: take mixer, mono: take mono, stereo: take stereo, seed: 0x2545f491, block: 0,
+        failures: 0)
+}
+
+fn v3(x: f32, y: f32, z: f32) -> miniaudio.Vec3 {
+    miniaudio.Vec3(x: x, y: y, z: z)
+}
+
+fn f(n: u64) -> f32 {
+    float.from_int(n)
+}
+
+// Integer triangle plus LCG noise, exact in f32, distinct per voice and block.
+fn source(mut t: Tape, voice: u64) {
+    let period = 40 + voice * 17
+    for i in 0u64 .. BLOCK_FRAMES {
+        t.seed = int.wrapping_add(int.wrapping_mul(t.seed, 1664525), 1013904223)
+        let noise: u32 = t.seed >> 20
+        let at = (t.block * BLOCK_FRAMES + i) % period
+        let tri = if at * 2 < period {
+            at * 2
+        } else {
+            (period - at) * 2
+        }
+        let tri_f: f32 = float.from_int(tri)
+        let noise_f: f32 = float.from_int(noise)
+        let sample = (tri_f / f(period) - 0.5) * 0.6 + (noise_f / 4096.0 - 0.5) * 0.1
+        list.set_word_le(mut t.mono, i * 4, float.to_bits32(sample))
+    }
+}
+
+fn check(mut t: Tape, r: Result[(), miniaudio.Error]) {
+    if let Error(_) = r {
+        t.failures = t.failures + 1
+    }
+}
+
+fn spatial(mut t: Tape, voice: u64) {
+    let b = f(t.block)
+    let k = f(voice)
+    let attenuation = match voice % 4 {
+        0 => miniaudio.NoAttenuation,
+        1 => miniaudio.Inverse,
+        2 => miniaudio.Linear,
+        _ => miniaudio.Exponential,
+    }
+    let smooth: u64 = match voice % 3 {
+        0 => 0,
+        1 => 64,
+        _ => 960,
+    }
+    // Each voice circles the listener at its own radius and speed.
+    let angle = b * 0.21 * (k + 1.0)
+    let (s, c) = std.float.sin_cos_f32(angle)
+    let radius = 2.0 + k * 3.5
+    let r = miniaudio.set_voice_spatial(mut t.mixer, voice, v3(radius * s, k - 3.0, 0.0 - radius *
+        c), v3(c * 4.0, 0.0, s * 4.0), 1.0 + k * 0.25, 40.0, 0.5 + k * 0.2, 1.0, attenuation,
+        smooth)
+    check(mut t, r)
+    // Occlusion runs through bypass (0) and several Butterworth corners.
+    let thickness = match (t.block + voice) % 4 {
+        0 => 0.0f32,
+        1 => 0.6f32,
+        2 => 2.5f32,
+        _ => 6.0f32,
+    }
+    if let Error(_) = miniaudio.set_voice_occlusion(mut t.mixer, voice, thickness) {
+        t.failures = t.failures + 1
+    }
+    // Even voices use the KEMAR HRTF, odd voices pan; voice 5 switches to HRTF at block 16
+    // and voice 6 falls silent from block 30.
+    let hrtf = voice % 2 == 0 || (voice == 5 && t.block >= 16)
+    let active = !(voice == 6 && t.block >= 30)
+    let r2 = miniaudio.set_voice_flags(mut t.mixer, voice, active, hrtf, 0.4 + k * 0.05)
+    check(mut t, r2)
+}
+
+/// Renders the next tape block. A refused mixer call fails the run.
+pub fn step(mut t: Tape, mut out: Bytes) {
+    let b = f(t.block)
+    let (ls, lc) = std.float.sin_cos_f32(b * 0.13)
+    let listened = miniaudio.set_listener(mut t.mixer, v3(b * 0.05, 0.0, 0.0), v3(ls, 0.0, 0.0 -
+        lc), v3(1.5, 0.0, 0.0))
+    check(mut t, listened)
+    if t.block == 0 {
+        let wet = miniaudio.set_reverb(mut t.mixer, 0.35, 1.4)
+        check(mut t, wet)
+    }
+    if t.block == 24 {
+        let dry = miniaudio.set_reverb(mut t.mixer, 0.12, 0.3)
+        check(mut t, dry)
+    }
+    if t.block == 12 {
+        let first = miniaudio.reset_voice(mut t.mixer, 2)
+        check(mut t, first)
+        let second = miniaudio.reset_voice(mut t.mixer, 3)
+        check(mut t, second)
+    }
+    for v in 0u64 .. VOICES {
+        spatial(mut t, v)
+        source(mut t, v)
+        let rendered = if v == 0 {
+            miniaudio.render_voice(mut t.mixer, v, t.mono, mut t.stereo)
+        } else {
+            miniaudio.mix_add(mut t.mixer, v, t.mono, mut t.stereo)
+        }
+        if let Error(_) = rendered {
+            t.failures = t.failures + 1
+        }
+    }
+    if let Error(_) = miniaudio.apply_reverb(mut t.mixer, mut t.stereo) {
+        t.failures = t.failures + 1
+    }
+    for i in 0u64 .. BLOCK_FRAMES * 8 {
+        out[i] = t.stereo[i]
+    }
+    for v in 0u64 .. VOICES {
+        let ratio = match miniaudio.doppler_pitch(t.mixer, v) {
+            Ok(x) => x,
+            Error(_) => -1.0f32,
+        }
+        list.set_word_le(mut out, BLOCK_FRAMES * 8 + v * 4, float.to_bits32(ratio))
+    }
+    if t.failures != 0 {
+        fail("a mixer call refused a tape input")
+    }
+    t.block = t.block + 1
+}
+
+/// Compute entry: render one block and return it.
+pub fn block(mut t: Tape) -> Bytes {
+    let mut out: Bytes = list.with_capacity(BLOCK_BYTES)
+    list.fill(mut out, BLOCK_BYTES, 0)
+    step(mut t, mut out)
+    out
+}

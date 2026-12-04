@@ -55,3 +55,15 @@ MIT Media Lab, May 1994. The table in `kemar.hirsel` comes from
 Regenerate it with `python3 scripts/gen_kemar_table.py compact kemar.hirsel`.
 The measurement license is in `vendor/kemar/LICENSE`; see `NOTICES.md` for
 third-party notices.
+
+## Browser
+
+The mixer and spatializer are plain Hirsel with no native calls, so a package
+that uses only them builds for `wasm32-unknown-unknown` as a compute module
+with no imports. `web/parity/run.sh` checks that build. It renders a 48-block
+tape (960-frame stereo blocks, eight voices covering every attenuation model,
+gain smoothing, occlusion, HRTF switching, deactivation, voice reset, reverb
+changes and Doppler pitch) as a compute module in Chrome and as a native
+program, and requires the two outputs to be byte-identical. A package that
+depends on miniaudio still declares `authority: [Foreign]`, even when it never
+opens a device.
