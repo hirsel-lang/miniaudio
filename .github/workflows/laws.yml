@@ -1,54 +1,38 @@
 name: Package laws
+
 on:
   pull_request:
-  schedule:
-    - cron: '41 5 * * *'
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '55 1 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: laws-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-
-env:
-  HIRSEL_VERSION: v0.4.2-pre
-  HIRSEL_DARWIN_SHA256: '8ef8badb87fcbd9a9ce2cd600b29cd62647de96be5b6a88982ff2080cb35c188'
-
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@main
     with:
-      package-allow: '{".":"Foreign"}'
-
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install PipeWire client runtime
-        run: sudo apt-get install -y libpipewire-0.3-0t64
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-      - name: Fetch locked dependencies
-        run: hirsel fetch . --locked
-      - name: Format, check, audit, laws, and pack
-        run: |
-          set -eu
-          hirsel fmt --check --signatures .
-          hirsel check . --frozen
-          hirsel audit . --frozen || true
-          hirsel test . --locked --rerun --test-timeout 300 \
-            --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
-          hirsel pack . --frozen -o "$RUNNER_TEMP/miniaudio.hpkg"
+      allow: '{".":"Foreign"}'
+      tests: . --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
+      setup: sudo apt-get install -y libpipewire-0.3-0t64
+      checks: |
+        hirsel fmt --check --signatures .
+        hirsel pack . --frozen -o "$RUNNER_TEMP/miniaudio.hpkg"
 
   darwin:
     runs-on: macos-26
+    # Darwin keeps its own release pin until a qualified release ships a Darwin asset (G-49).
+    env:
+      HIRSEL_VERSION: v0.4.2-pre
+      HIRSEL_DARWIN_SHA256: '8ef8badb87fcbd9a9ce2cd600b29cd62647de96be5b6a88982ff2080cb35c188'
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
