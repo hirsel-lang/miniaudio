@@ -1,23 +1,47 @@
-pub fn device_create(f: Foreign[miniaudio.Audio], mode: u32, channels: u32, ring_frames: u32,
-    use_null_backend: u32, mut err: Bytes) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
+pub fn device_create(
+    f: Foreign[miniaudio.Audio],
+    mode: u32,
+    channels: u32,
+    ring_frames: u32,
+    use_null_backend: u32,
+    mut err: Bytes,
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
 
-pub fn device_destroy(f: Foreign[miniaudio.Audio], take dev: foreign.Ptr[
-    miniaudio.DeviceHandle]) waits
+pub fn device_destroy(
+    f: Foreign[miniaudio.Audio],
+    take dev: foreign.Ptr[miniaudio.DeviceHandle],
+) waits
 
-pub fn device_start(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle]) ->
-    i32 waits
+pub fn device_start(
+    f: Foreign[miniaudio.Audio],
+    dev: foreign.Ptr[miniaudio.DeviceHandle],
+) -> i32 waits
 
-pub fn device_stop(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle]) ->
-    i32 waits
+pub fn device_stop(
+    f: Foreign[miniaudio.Audio],
+    dev: foreign.Ptr[miniaudio.DeviceHandle],
+) -> i32 waits
 
-pub fn device_push_playback(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle],
-    pcm: Bytes) -> i32
+pub fn device_push_playback(
+    f: Foreign[miniaudio.Audio],
+    dev: foreign.Ptr[miniaudio.DeviceHandle],
+    pcm: Bytes,
+) -> i32
 
-pub fn device_pull_capture(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle],
-    mut pcm: Bytes) -> i32
+pub fn device_pull_capture(
+    f: Foreign[miniaudio.Audio],
+    dev: foreign.Ptr[miniaudio.DeviceHandle],
+    mut pcm: Bytes,
+) -> i32
 
-pub fn device_pull_null_consumed(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[
-    miniaudio.DeviceHandle], mut pcm: Bytes) -> i32
+pub fn device_pull_null_consumed(
+    f: Foreign[miniaudio.Audio],
+    dev: foreign.Ptr[miniaudio.DeviceHandle],
+    mut pcm: Bytes,
+) -> i32
 
-pub fn device_stats(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle],
-    mut out: Bytes) -> i32
+pub fn device_stats(
+    f: Foreign[miniaudio.Audio],
+    dev: foreign.Ptr[miniaudio.DeviceHandle],
+    mut out: Bytes,
+) -> i32

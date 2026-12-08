@@ -28,8 +28,14 @@ pub fn init() -> Tape {
     list.fill(mut mono, BLOCK_FRAMES * 4, 0)
     let mut stereo: Bytes = list.with_capacity(BLOCK_FRAMES * 8)
     list.fill(mut stereo, BLOCK_FRAMES * 8, 0)
-    Tape(mixer: take mixer, mono: take mono, stereo: take stereo, seed: 0x2545f491, block: 0,
-        failures: 0)
+    Tape(
+        mixer: take mixer,
+        mono: take mono,
+        stereo: take stereo,
+        seed: 0x2545f491,
+        block: 0,
+        failures: 0,
+    )
 }
 
 fn v3(x: f32, y: f32, z: f32) -> miniaudio.Vec3 {
@@ -83,9 +89,18 @@ fn spatial(mut t: Tape, voice: u64) {
     let angle = b * 0.21 * (k + 1.0)
     let (s, c) = std.float.sin_cos_f32(angle)
     let radius = 2.0 + k * 3.5
-    let r = miniaudio.set_voice_spatial(mut t.mixer, voice, v3(radius * s, k - 3.0, 0.0 - radius *
-        c), v3(c * 4.0, 0.0, s * 4.0), 1.0 + k * 0.25, 40.0, 0.5 + k * 0.2, 1.0, attenuation,
-        smooth)
+    let r = miniaudio.set_voice_spatial(
+        mut t.mixer,
+        voice,
+        v3(radius * s, k - 3.0, 0.0 - radius * c),
+        v3(c * 4.0, 0.0, s * 4.0),
+        1.0 + k * 0.25,
+        40.0,
+        0.5 + k * 0.2,
+        1.0,
+        attenuation,
+        smooth,
+    )
     check(mut t, r)
     // Occlusion runs through bypass (0) and several Butterworth corners.
     let thickness = match (t.block + voice) % 4 {
@@ -109,8 +124,12 @@ fn spatial(mut t: Tape, voice: u64) {
 pub fn step(mut t: Tape, mut out: Bytes) {
     let b = f(t.block)
     let (ls, lc) = std.float.sin_cos_f32(b * 0.13)
-    let listened = miniaudio.set_listener(mut t.mixer, v3(b * 0.05, 0.0, 0.0), v3(ls, 0.0, 0.0 -
-        lc), v3(1.5, 0.0, 0.0))
+    let listened = miniaudio.set_listener(
+        mut t.mixer,
+        v3(b * 0.05, 0.0, 0.0),
+        v3(ls, 0.0, 0.0 - lc),
+        v3(1.5, 0.0, 0.0),
+    )
     check(mut t, listened)
     if t.block == 0 {
         let wet = miniaudio.set_reverb(mut t.mixer, 0.35, 1.4)

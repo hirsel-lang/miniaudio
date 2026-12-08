@@ -66,15 +66,20 @@ pub opaque type Reverb {
 fn delays(lengths: Inline[u64, 6]) -> List[Delay] {
     let mut out: List[Delay] = list.with_capacity(6)
     for i in 0u64 .. 6u64 {
-        list.push(mut out,
-            Delay(samples: silence(lengths[i]), cursor: 0, feedback: 0.0, damped: 0.0))
+        list.push(
+            mut out,
+            Delay(samples: silence(lengths[i]), cursor: 0, feedback: 0.0, damped: 0.0),
+        )
     }
     out
 }
 
 pub fn reverb() -> Reverb {
-    let mut rev = Reverb(left: delays([1116, 1188, 1277, 1356, 556, 441]), right: delays([1139,
-        1211, 1300, 1379, 579, 464]), send: 0.0)
+    let mut rev = Reverb(
+        left: delays([1116, 1188, 1277, 1356, 556, 441]),
+        right: delays([1139, 1211, 1300, 1379, 579, 464]),
+        send: 0.0,
+    )
     set_reverb(mut rev, 0.0, 0.5)
     rev
 }
