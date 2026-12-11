@@ -8,6 +8,10 @@ mixer exposes a Doppler pitch ratio for callers that resample voice input.
 ## Device I/O
 
 The native device API supports mono and stereo playback, capture, and duplex I/O.
+Call `backend_availability` to inspect the compiled host backend (`PipeWire` or
+`CoreAudio`), whether it is currently reachable with audio endpoints, and the
+deterministic `Null` fallback. Call `enumerate_devices` (or `list_playback_devices`
+/ `list_capture_devices`) for bounded endpoint metadata up to `MAX_DEVICES` (64).
 Pass an audio grant to `open_device` to allocate its rings. `start_device` opens
 the default endpoints through the host's PipeWire session on x86-64 Linux or through
 CoreAudio and AudioToolbox on Apple Silicon. It reports `BackendError` on a failed

@@ -3,7 +3,7 @@ pkg_v1.Lock(
     packages: [
         ("hirsel.ai/miniaudio@1", LockRow(
             kind: Member(
-                version: "1.0.3",
+                version: "1.1.0",
                 dir: ".",
             ),
             edges: ["std@1"],

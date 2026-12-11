@@ -51,6 +51,7 @@ elif [ "$os" = Darwin ]; then
         -ffile-prefix-map="$root=." -ffile-prefix-map="$stage=stage" -I"$stage" \
         -c c/device.c -o "$stage/hma_raw.o"
     cat > "$stage/hma_exports.txt" <<'EOF'
+_hma_backend_availability
 _hma_device_create
 _hma_device_destroy
 _hma_device_pull_capture
@@ -59,6 +60,7 @@ _hma_device_push_playback
 _hma_device_start
 _hma_device_stats
 _hma_device_stop
+_hma_enumerate_devices
 EOF
     ld -r -platform_version macos "$MACOSX_DEPLOYMENT_TARGET" "$sdk_version" \
         -exported_symbols_list "$stage/hma_exports.txt" \

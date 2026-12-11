@@ -12,6 +12,126 @@ HIRSEL_ABI_TEXT
 enum { Playback, Capture, Duplex };
 enum { BadArg = -1, Allocation = -2, Backend = -3, State = -4 };
 enum { Rate = 48000, Period = 256 };
+enum {
+    BackendNull = 0,
+    BackendPipeWire = 1,
+    BackendCoreAudio = 2,
+};
+enum {
+    DirOutput = 0,
+    DirInput = 1,
+    DirCountOnly = 2,
+};
+enum {
+    MaxDevices = 64,
+    NameCap = 128,
+    DeviceFlagDefault = 1u,
+    AvailBytes = 24,
+    EnumHeaderBytes = 16,
+    EnumRecordBytes = 16 + NameCap * 2,
+};
+
+typedef struct {
+    uint32_t flags;
+    uint32_t channels;
+    uint32_t sample_rate;
+    uint16_t id_len;
+    uint16_t name_len;
+    uint8_t id[NameCap];
+    uint8_t name[NameCap];
+} DeviceRecord;
+
+typedef struct {
+    uint32_t host_backend;
+    bool host_reachable;
+    uint32_t total_playback;
+    uint32_t total_capture;
+    uint32_t want_direction;
+    uint32_t max_records;
+    uint32_t record_count;
+    DeviceRecord records[MaxDevices];
+} HostDeviceQuery;
+
+static uint16_t copy_utf8_bounded(uint8_t dst[NameCap], const char *src)
+{
+    memset(dst, 0, NameCap);
+    if (!src) return 0;
+    const uint8_t *p = (const uint8_t *)src;
+    uint16_t out = 0;
+    while (*p != 0 && out < NameCap) {
+        uint8_t b0 = p[0];
+        if (b0 < 0x80u) {
+            dst[out++] = b0;
+            p += 1;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            uint8_t b1 = p[1];
+            if (b0 >= 0xC2u && (b1 & 0xC0u) == 0x80u) {
+                if (out + 2u > NameCap) break;
+                dst[out++] = b0;
+                dst[out++] = b1;
+                p += 2;
+            } else {
+                dst[out++] = '?';
+                p += 1;
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            uint8_t b1 = p[1];
+            uint8_t b2 = (b1 != 0) ? p[2] : 0;
+            bool valid = (b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u &&
+                         !(b0 == 0xE0u && b1 < 0xA0u) &&
+                         !(b0 == 0xEDu && b1 >= 0xA0u);
+            if (valid) {
+                if (out + 3u > NameCap) break;
+                dst[out++] = b0;
+                dst[out++] = b1;
+                dst[out++] = b2;
+                p += 3;
+            } else {
+                dst[out++] = '?';
+                p += 1;
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            uint8_t b1 = p[1];
+            uint8_t b2 = (b1 != 0) ? p[2] : 0;
+            uint8_t b3 = (b2 != 0) ? p[3] : 0;
+            bool valid = b0 <= 0xF4u &&
+                         (b1 & 0xC0u) == 0x80u &&
+                         (b2 & 0xC0u) == 0x80u &&
+                         (b3 & 0xC0u) == 0x80u &&
+                         !(b0 == 0xF0u && b1 < 0x90u) &&
+                         !(b0 == 0xF4u && b1 >= 0x90u);
+            if (valid) {
+                if (out + 4u > NameCap) break;
+                dst[out++] = b0;
+                dst[out++] = b1;
+                dst[out++] = b2;
+                dst[out++] = b3;
+                p += 4;
+            } else {
+                dst[out++] = '?';
+                p += 1;
+            }
+        } else {
+            dst[out++] = '?';
+            p += 1;
+        }
+    }
+    return out;
+}
+
+static void put_u16_le(uint8_t *dst, uint16_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void put_u32_le(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
 
 typedef struct {
     uint8_t *data;
@@ -251,5 +371,69 @@ int32_t hma_device_stats(void *ptr, uint8_t *out, uint64_t len)
     };
     if (len < sizeof(stats)) return BadArg;
     memcpy(out, stats, sizeof(stats));
+    return 0;
+}
+
+int32_t hma_backend_availability(uint8_t *out, uint64_t len)
+{
+    if (!out || len < AvailBytes) return BadArg;
+    HostDeviceQuery *q = calloc(1, sizeof(*q));
+    if (!q) return Allocation;
+    q->want_direction = DirCountOnly;
+    q->max_records = 0;
+    host_query_devices(q);
+    bool host_avail = q->host_reachable && (q->total_playback > 0 || q->total_capture > 0);
+    uint32_t active = host_avail ? q->host_backend : BackendNull;
+    uint32_t playback_n = host_avail ? q->total_playback : 0u;
+    uint32_t capture_n = host_avail ? q->total_capture : 0u;
+    put_u32_le(out + 0, q->host_backend);
+    put_u32_le(out + 4, host_avail ? 1u : 0u);
+    put_u32_le(out + 8, 1u);
+    put_u32_le(out + 12, active);
+    put_u32_le(out + 16, playback_n);
+    put_u32_le(out + 20, capture_n);
+    free(q);
+    return 0;
+}
+
+int32_t hma_enumerate_devices(uint32_t direction, uint32_t max_devices,
+                              uint8_t *out, uint64_t len)
+{
+    if ((direction != DirOutput && direction != DirInput) || max_devices > MaxDevices)
+        return BadArg;
+    uint64_t needed = (uint64_t)EnumHeaderBytes + (uint64_t)max_devices * (uint64_t)EnumRecordBytes;
+    if (!out || len < needed) return BadArg;
+    HostDeviceQuery *q = calloc(1, sizeof(*q));
+    if (!q) return Allocation;
+    q->want_direction = direction;
+    q->max_records = max_devices;
+    host_query_devices(q);
+    bool host_avail = q->host_reachable && (q->total_playback > 0 || q->total_capture > 0);
+    uint32_t backend = host_avail ? q->host_backend : BackendNull;
+    uint32_t total = 0u;
+    uint32_t count = 0u;
+    if (host_avail) {
+        total = (direction == DirOutput) ? q->total_playback : q->total_capture;
+        count = q->record_count;
+        if (count > max_devices) count = max_devices;
+        if (count > total) total = count;
+    }
+    memset(out, 0, (size_t)needed);
+    put_u32_le(out + 0, backend);
+    put_u32_le(out + 4, host_avail ? 1u : 0u);
+    put_u32_le(out + 8, count);
+    put_u32_le(out + 12, total);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *dst = out + EnumHeaderBytes + (size_t)i * EnumRecordBytes;
+        const DeviceRecord *rec = &q->records[i];
+        put_u32_le(dst + 0, rec->flags);
+        put_u32_le(dst + 4, rec->channels);
+        put_u32_le(dst + 8, rec->sample_rate);
+        put_u16_le(dst + 12, rec->id_len);
+        put_u16_le(dst + 14, rec->name_len);
+        memcpy(dst + 16, rec->id, NameCap);
+        memcpy(dst + 16 + NameCap, rec->name, NameCap);
+    }
+    free(q);
     return 0;
 }

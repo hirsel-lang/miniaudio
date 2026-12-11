@@ -9,7 +9,19 @@ pub const SAMPLE_RATE: u64 = 48000
 
 pub const HRTF_TAPS: u64 = 128
 
+/// Maximum number of native devices returned by one bounded enumeration call.
+pub const MAX_DEVICES: u64 = 64
+
+/// Maximum UTF-8 byte length of an enumerated device identifier or name.
+pub const MAX_DEVICE_NAME_BYTES: u64 = 128
+
 pub type DeviceMode = Playback | Capture | Duplex
+
+/// Native audio backend identifier.
+pub type Backend: key = Null | PipeWire | CoreAudio
+
+/// Direction of an enumerated native audio endpoint.
+pub type DeviceDirection: key = Output | Input
 
 pub type AttenuationModel = NoAttenuation | Inverse | Linear | Exponential
 
@@ -27,6 +39,35 @@ pub type DeviceStats {
     capture_overruns: u64,
     capture_underruns: u64,
     callback_frames_total: u64
+}
+
+/// Explicit host and null backend availability snapshot.
+pub type BackendAvailability {
+    host_backend: Backend,
+    host_available: bool,
+    null_available: bool,
+    active_backend: Backend,
+    playback_devices: u64,
+    capture_devices: u64
+}
+
+/// Metadata for one enumerated native audio endpoint.
+pub type DeviceInfo {
+    id: String,
+    name: String,
+    direction: DeviceDirection,
+    is_default: bool,
+    channels: u64,
+    sample_rate: u64
+}
+
+/// Result of a bounded native audio device enumeration query.
+pub type DeviceList {
+    backend: Backend,
+    backend_available: bool,
+    devices: List[DeviceInfo],
+    total_found: u64,
+    truncated: bool
 }
 
 pub opaque resource type Device: send {
@@ -162,6 +203,149 @@ pub fn device_stats(dev: Device) -> Result[DeviceStats, Error] {
         capture_underruns: list.word_le(buf, 24),
         callback_frames_total: list.word_le(buf, 32),
     ))
+}
+
+fn backend_from_code(code: u32) -> Backend noalloc {
+    match code {
+        1 => PipeWire,
+        2 => CoreAudio,
+        _ => Null,
+    }
+}
+
+fn direction_code(direction: DeviceDirection) -> u32 noalloc {
+    match direction {
+        Output => 0,
+        Input => 1,
+    }
+}
+
+fn read_u64_from_u32_le(buf: Bytes, offset: u64) -> u64 noalloc {
+    let v: u32 = list.word_le(buf, offset)
+    int.widen(v)
+}
+
+fn read_u64_from_u16_le(buf: Bytes, offset: u64) -> u64 noalloc {
+    let v: u16 = list.word_le(buf, offset)
+    let w: u32 = int.widen(v)
+    int.widen(w)
+}
+
+fn decode_utf8_field(buf: Bytes, offset: u64, byte_len: u64) -> String {
+    let capped = if byte_len > MAX_DEVICE_NAME_BYTES {
+        MAX_DEVICE_NAME_BYTES
+    } else {
+        byte_len
+    }
+    let mut raw: Bytes = list.with_capacity(capped)
+    for i in 0u64 .. capped {
+        list.push(mut raw, buf[offset + i])
+    }
+    match string.from_utf8(take raw) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+/// Reports the compiled host audio backend, whether it is currently reachable
+/// with at least one audio endpoint, whether the deterministic null backend is
+/// available (always true), the active backend, and host playback/capture counts.
+/// Safe to call in headless or no-audio-device environments.
+pub fn backend_availability(f: Foreign[Audio]) -> Result[BackendAvailability, Error] waits {
+    let mut buf: Bytes = list.with_capacity(24)
+    list.fill(mut buf, 24, 0)
+    status(native.backend_availability(f, mut buf))?
+    let host_code: u32 = list.word_le(buf, 0)
+    let host_avail_u32: u32 = list.word_le(buf, 4)
+    let null_avail_u32: u32 = list.word_le(buf, 8)
+    let active_code: u32 = list.word_le(buf, 12)
+    Ok(BackendAvailability(
+        host_backend: backend_from_code(host_code),
+        host_available: host_avail_u32 != 0,
+        null_available: null_avail_u32 != 0,
+        active_backend: backend_from_code(active_code),
+        playback_devices: read_u64_from_u32_le(buf, 16),
+        capture_devices: read_u64_from_u32_le(buf, 20),
+    ))
+}
+
+/// Enumerates up to `max_devices` native endpoints for `direction` (`Output` or
+/// `Input`), with `max_devices <= MAX_DEVICES`.
+/// Returns an empty list with `backend_available == false` and `backend == Null`
+/// in headless environments where no host audio backend or endpoint is available.
+pub fn enumerate_devices(
+    f: Foreign[Audio],
+    direction: DeviceDirection,
+    max_devices: u64,
+) -> Result[DeviceList, Error] waits {
+    if max_devices > MAX_DEVICES {
+        return Error(BadArg)
+    }
+    let header_bytes: u64 = 16
+    let record_bytes: u64 = 16 + MAX_DEVICE_NAME_BYTES * 2
+    let total_bytes: u64 = header_bytes + max_devices * record_bytes
+    let mut buf: Bytes = list.with_capacity(total_bytes)
+    list.fill(mut buf, total_bytes, 0)
+    status(native.enumerate_devices(
+        f,
+        direction_code(direction),
+        int.narrow(max_devices),
+        mut buf,
+    ))?
+    let backend_code: u32 = list.word_le(buf, 0)
+    let avail_u32: u32 = list.word_le(buf, 4)
+    let count_u64 = read_u64_from_u32_le(buf, 8)
+    let total_found = read_u64_from_u32_le(buf, 12)
+    let capped_count = if count_u64 > max_devices {
+        max_devices
+    } else {
+        count_u64
+    }
+    let mut devices: List[DeviceInfo] = list.with_capacity(capped_count)
+    for i in 0u64 .. capped_count {
+        let base = header_bytes + i * record_bytes
+        let flags: u32 = list.word_le(buf, base)
+        let channels = read_u64_from_u32_le(buf, base + 4)
+        let sample_rate = read_u64_from_u32_le(buf, base + 8)
+        let id_len = read_u64_from_u16_le(buf, base + 12)
+        let name_len = read_u64_from_u16_le(buf, base + 14)
+        let id = decode_utf8_field(buf, base + 16, id_len)
+        let name = decode_utf8_field(buf, base + 16 + MAX_DEVICE_NAME_BYTES, name_len)
+        list.push(
+            mut devices,
+            DeviceInfo(
+                id: take id,
+                name: take name,
+                direction: direction,
+                is_default: (flags & 1u32) != 0,
+                channels: channels,
+                sample_rate: sample_rate,
+            ),
+        )
+    }
+    Ok(DeviceList(
+        backend: backend_from_code(backend_code),
+        backend_available: avail_u32 != 0,
+        devices: take devices,
+        total_found: total_found,
+        truncated: total_found > capped_count,
+    ))
+}
+
+/// Convenience wrapper for bounded playback (`Output`) device enumeration.
+pub fn list_playback_devices(
+    f: Foreign[Audio],
+    max_devices: u64,
+) -> Result[DeviceList, Error] waits {
+    enumerate_devices(f, Output, max_devices)
+}
+
+/// Convenience wrapper for bounded capture (`Input`) device enumeration.
+pub fn list_capture_devices(
+    f: Foreign[Audio],
+    max_devices: u64,
+) -> Result[DeviceList, Error] waits {
+    enumerate_devices(f, Input, max_devices)
 }
 
 type Voice {

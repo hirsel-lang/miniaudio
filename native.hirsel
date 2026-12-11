@@ -47,3 +47,12 @@ pub fn device_stats(
     dev: foreign.Ptr[miniaudio.DeviceHandle],
     mut out: Bytes,
 ) -> i32
+
+pub fn backend_availability(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+
+pub fn enumerate_devices(
+    f: Foreign[miniaudio.Audio],
+    direction: u32,
+    max_devices: u32,
+    mut out: Bytes,
+) -> i32 waits

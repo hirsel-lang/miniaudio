@@ -450,3 +450,146 @@ fn law_occupied_voice_reset_matches_fresh_slot() -> Result[(), miniaudio.Error] 
         _ => Error(BadArg),
     }
 }
+
+/// Law 9 (Backend availability invariants): reports a real compiled host backend
+/// (`PipeWire` or `CoreAudio`), always reports `null_available == true`, keeps
+/// `active_backend` consistent with `host_available`, and never fails or hangs
+/// in headless CI environments.
+/// Catches: uninitialized availability fields, `Null` reported as `host_backend`,
+/// inconsistent `active_backend` vs `host_available`, or crashes when no audio
+/// daemon/hardware is present.
+@test
+fn law_backend_availability_reporting(
+    f: Foreign[miniaudio.Audio],
+) -> Result[(), miniaudio.Error] waits {
+    let avail = miniaudio.backend_availability(f)?
+    assert(avail.null_available)
+    let host_is_native = match avail.host_backend {
+        PipeWire => true,
+        CoreAudio => true,
+        Null => false,
+    }
+    assert(host_is_native)
+    if avail.host_available {
+        assert(avail.active_backend == avail.host_backend)
+        assert(avail.playback_devices > 0 || avail.capture_devices > 0)
+    } else {
+        assert(avail.active_backend == Null)
+        assert(avail.playback_devices == 0)
+        assert(avail.capture_devices == 0)
+    }
+    Ok(())
+}
+
+/// Law 10 (Device enumeration bounds): rejects `max_devices > MAX_DEVICES` with
+/// `BadArg`, honors `max_devices == 0` and `max_devices == 1` caps with accurate
+/// `truncated` / `total_found` accounting, and enforces UTF-8 name/id length caps.
+/// Catches: unbounded native allocations, missing `MAX_DEVICES` validation,
+/// wrong `truncated` flag when capped, or oversized/empty device metadata fields.
+@test
+fn law_device_enumeration_bounds(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] waits {
+    match miniaudio.enumerate_devices(f, Output, miniaudio.MAX_DEVICES + 1) {
+        Error(BadArg) => (),
+        _ => return Error(InvalidState),
+    }
+    match miniaudio.enumerate_devices(f, Input, miniaudio.MAX_DEVICES + 1) {
+        Error(BadArg) => (),
+        _ => return Error(InvalidState),
+    }
+    let zero_out = miniaudio.list_playback_devices(f, 0)?
+    assert(list.len(zero_out.devices) == 0)
+    assert(zero_out.truncated == (zero_out.total_found > 0))
+    let zero_in = miniaudio.list_capture_devices(f, 0)?
+    assert(list.len(zero_in.devices) == 0)
+    assert(zero_in.truncated == (zero_in.total_found > 0))
+    let one_out = miniaudio.list_playback_devices(f, 1)?
+    assert(list.len(one_out.devices) <= 1)
+    assert(list.len(one_out.devices) <= one_out.total_found)
+    assert(one_out.truncated == (one_out.total_found > list.len(one_out.devices)))
+    let full_out = miniaudio.list_playback_devices(f, miniaudio.MAX_DEVICES)?
+    let full_in = miniaudio.list_capture_devices(f, miniaudio.MAX_DEVICES)?
+    assert(list.len(full_out.devices) <= miniaudio.MAX_DEVICES)
+    assert(list.len(full_in.devices) <= miniaudio.MAX_DEVICES)
+    assert(full_out.truncated == (full_out.total_found > list.len(full_out.devices)))
+    assert(full_in.truncated == (full_in.total_found > list.len(full_in.devices)))
+    for i in 0u64 .. list.len(full_out.devices) {
+        let d = full_out.devices[i]
+        assert(d.direction == Output)
+        let id_bytes = list.len(string.as_bytes(d.id))
+        let name_bytes = list.len(string.as_bytes(d.name))
+        assert(id_bytes > 0 && id_bytes <= miniaudio.MAX_DEVICE_NAME_BYTES)
+        assert(name_bytes > 0 && name_bytes <= miniaudio.MAX_DEVICE_NAME_BYTES)
+    }
+    for i in 0u64 .. list.len(full_in.devices) {
+        let d = full_in.devices[i]
+        assert(d.direction == Input)
+        let id_bytes = list.len(string.as_bytes(d.id))
+        let name_bytes = list.len(string.as_bytes(d.name))
+        assert(id_bytes > 0 && id_bytes <= miniaudio.MAX_DEVICE_NAME_BYTES)
+        assert(name_bytes > 0 && name_bytes <= miniaudio.MAX_DEVICE_NAME_BYTES)
+    }
+    Ok(())
+}
+
+/// Law 11 (Default-device uniqueness and backend consistency): at most one
+/// playback device and at most one capture device is marked `is_default`, and
+/// enumeration backend metadata agrees with `backend_availability`.
+/// Catches: multiple default markers in one direction, stale flags across
+/// records, or backend status mismatch between enumeration and availability.
+@test
+fn law_default_device_flags_unique(
+    f: Foreign[miniaudio.Audio],
+) -> Result[(), miniaudio.Error] waits {
+    let avail = miniaudio.backend_availability(f)?
+    let outs = miniaudio.list_playback_devices(f, miniaudio.MAX_DEVICES)?
+    let ins = miniaudio.list_capture_devices(f, miniaudio.MAX_DEVICES)?
+    assert(outs.backend_available == avail.host_available)
+    assert(ins.backend_available == avail.host_available)
+    assert(outs.backend == avail.active_backend)
+    assert(ins.backend == avail.active_backend)
+    let mut out_defaults: u64 = 0
+    for i in 0u64 .. list.len(outs.devices) {
+        if outs.devices[i].is_default {
+            out_defaults = out_defaults + 1
+        }
+    }
+    let mut in_defaults: u64 = 0
+    for i in 0u64 .. list.len(ins.devices) {
+        if ins.devices[i].is_default {
+            in_defaults = in_defaults + 1
+        }
+    }
+    assert(out_defaults <= 1)
+    assert(in_defaults <= 1)
+    if !avail.host_available {
+        assert(list.len(outs.devices) == 0 && outs.total_found == 0)
+        assert(list.len(ins.devices) == 0 && ins.total_found == 0)
+    }
+    Ok(())
+}
+
+/// Law 12 (Headless safety and leak-free repeated queries): repeated backend
+/// availability and device enumeration queries succeed cleanly in headless
+/// environments without hanging or leaking, and the null backend remains usable
+/// afterwards.
+/// Catches: leaked PipeWire contexts/loops or CoreFoundation refs, missing
+/// cleanup on early headless exit paths, or corrupted backend state blocking
+/// subsequent null-backend device creation.
+@test
+fn law_headless_enumeration_repeated_and_null_safe(
+    f: Foreign[miniaudio.Audio],
+) -> Result[(), miniaudio.Error] waits {
+    for _ in 0u64 .. 4u64 {
+        let avail = miniaudio.backend_availability(f)?
+        assert(avail.null_available)
+        let outs = miniaudio.enumerate_devices(f, Output, 8)?
+        let ins = miniaudio.enumerate_devices(f, Input, 8)?
+        assert(list.len(outs.devices) <= 8)
+        assert(list.len(ins.devices) <= 8)
+    }
+    let mut dev = miniaudio.open_device(f, Playback, 2, 256, true)?
+    miniaudio.start_device(mut dev)?
+    miniaudio.stop_device(mut dev)?
+    miniaudio.close_device(take dev)
+    Ok(())
+}

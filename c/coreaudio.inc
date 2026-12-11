@@ -1,7 +1,10 @@
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioToolbox/AudioQueue.h>
 #include <CoreAudio/AudioHardware.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <stddef.h>
+#include <stdio.h>
 
 enum {
     QueueBuffers = 4,
@@ -570,4 +573,163 @@ static bool host_start(Device *d)
         }
     }
     return true;
+}
+
+static uint32_t query_device_channels(AudioDeviceID id, bool input)
+{
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyStreamConfiguration,
+        input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(id, &addr, 0, NULL, &size) != 0) return 0;
+    if (size < sizeof(AudioBufferList) || size > 65536u) return 0;
+
+    uint64_t stack_buf[512];
+    void *heap_buf = NULL;
+    AudioBufferList *list = NULL;
+    if (size <= sizeof(stack_buf)) {
+        list = (AudioBufferList *)stack_buf;
+    } else {
+        heap_buf = malloc(size);
+        if (!heap_buf) return 0;
+        list = (AudioBufferList *)heap_buf;
+    }
+
+    uint32_t channels = 0;
+    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, list) == 0 &&
+        size >= offsetof(AudioBufferList, mBuffers)) {
+        size_t max_bufs = (size - offsetof(AudioBufferList, mBuffers)) / sizeof(AudioBuffer);
+        UInt32 n = list->mNumberBuffers;
+        if ((size_t)n > max_bufs) n = (UInt32)max_bufs;
+        for (UInt32 i = 0; i < n; ++i) {
+            channels += (uint32_t)list->mBuffers[i].mNumberChannels;
+        }
+    }
+    free(heap_buf);
+    return channels;
+}
+
+static uint32_t query_device_sample_rate(AudioDeviceID id, bool input)
+{
+    Float64 rate = 0.0;
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyNominalSampleRate,
+        input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = sizeof(rate);
+    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &rate) != 0) {
+        addr.mScope = kAudioObjectPropertyScopeGlobal;
+        size = sizeof(rate);
+        if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &rate) != 0) return 0;
+    }
+    if (rate < 8000.0 || rate > 384000.0) return 0;
+    return (uint32_t)(rate + 0.5);
+}
+
+static uint16_t query_cfstring_prop(AudioDeviceID id, AudioObjectPropertySelector sel,
+                                    uint8_t dst[NameCap])
+{
+    memset(dst, 0, NameCap);
+    AudioObjectPropertyAddress addr = {
+        sel,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    CFStringRef str = NULL;
+    UInt32 size = sizeof(str);
+    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &str) != 0 || !str) return 0;
+    char tmp[NameCap * 4 + 1];
+    Boolean ok = CFStringGetCString(str, tmp, (CFIndex)sizeof(tmp), kCFStringEncodingUTF8);
+    CFRelease(str);
+    if (!ok) return 0;
+    return copy_utf8_bounded(dst, tmp);
+}
+
+static AudioDeviceID query_default_device_id(bool input)
+{
+    AudioObjectPropertyAddress addr = {
+        input ? kAudioHardwarePropertyDefaultInputDevice
+              : kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioDeviceID id = kAudioObjectUnknown;
+    UInt32 size = sizeof(id);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &id) != 0)
+        return kAudioObjectUnknown;
+    return id;
+}
+
+static void host_query_devices(HostDeviceQuery *q)
+{
+    enum { MaxHalDevices = 256 };
+    q->host_backend = BackendCoreAudio;
+    q->host_reachable = false;
+
+    AudioObjectPropertyAddress devs_addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devs_addr, 0, NULL, &size) != 0)
+        return;
+
+    q->host_reachable = true;
+    uint32_t raw_count = (uint32_t)(size / sizeof(AudioDeviceID));
+    if (raw_count == 0) return;
+
+    uint32_t cap = raw_count > MaxHalDevices ? MaxHalDevices : raw_count;
+    AudioDeviceID ids[MaxHalDevices];
+    UInt32 fetch_size = (UInt32)(cap * sizeof(AudioDeviceID));
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devs_addr, 0, NULL,
+                                   &fetch_size, ids) != 0) {
+        return;
+    }
+    uint32_t count = (uint32_t)(fetch_size / sizeof(AudioDeviceID));
+    if (count > cap) count = cap;
+
+    AudioDeviceID default_out =
+        (q->want_direction == DirOutput) ? query_default_device_id(false) : kAudioObjectUnknown;
+    AudioDeviceID default_in =
+        (q->want_direction == DirInput) ? query_default_device_id(true) : kAudioObjectUnknown;
+    bool marked_default = false;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        AudioDeviceID dev_id = ids[i];
+        uint32_t out_ch = query_device_channels(dev_id, false);
+        uint32_t in_ch = query_device_channels(dev_id, true);
+        if (out_ch > 0) q->total_playback++;
+        if (in_ch > 0) q->total_capture++;
+
+        bool want_this = (q->want_direction == DirOutput && out_ch > 0) ||
+                         (q->want_direction == DirInput && in_ch > 0);
+        if (!want_this || q->record_count >= q->max_records || q->record_count >= MaxDevices)
+            continue;
+
+        bool is_input = (q->want_direction == DirInput);
+        DeviceRecord *rec = &q->records[q->record_count++];
+        memset(rec, 0, sizeof(*rec));
+        rec->id_len = query_cfstring_prop(dev_id, kAudioDevicePropertyDeviceUID, rec->id);
+        if (rec->id_len == 0) {
+            char fallback[32];
+            snprintf(fallback, sizeof(fallback), "coreaudio-%u", (unsigned)dev_id);
+            rec->id_len = copy_utf8_bounded(rec->id, fallback);
+        }
+        rec->name_len = query_cfstring_prop(dev_id, kAudioObjectPropertyName, rec->name);
+        if (rec->name_len == 0) {
+            memcpy(rec->name, rec->id, rec->id_len);
+            rec->name_len = rec->id_len;
+        }
+        rec->channels = is_input ? in_ch : out_ch;
+        rec->sample_rate = query_device_sample_rate(dev_id, is_input);
+        AudioDeviceID def_target = is_input ? default_in : default_out;
+        if (!marked_default && def_target != kAudioObjectUnknown && dev_id == def_target) {
+            rec->flags |= DeviceFlagDefault;
+            marked_default = true;
+        }
+    }
 }

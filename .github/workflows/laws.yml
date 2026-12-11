@@ -40,6 +40,7 @@ jobs:
           cat > "$RUNNER_TEMP/native.h" <<'EOF'
           #include <stdint.h>
 
+          int32_t hma_backend_availability(uint8_t *out_ptr, uint64_t out_len);
           void * hma_device_create(uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *err_ptr, uint64_t err_len);
           void hma_device_destroy(void *);
           int32_t hma_device_pull_capture(void *, uint8_t *pcm_ptr, uint64_t pcm_len);
@@ -48,6 +49,7 @@ jobs:
           int32_t hma_device_start(void *);
           int32_t hma_device_stats(void *, uint8_t *out_ptr, uint64_t out_len);
           int32_t hma_device_stop(void *);
+          int32_t hma_enumerate_devices(uint32_t, uint32_t, uint8_t *out_ptr, uint64_t out_len);
 
           #ifdef __APPLE__
           #define HIRSEL_ABI_SECTION "__TEXT,__hirsel_abi"
@@ -55,8 +57,8 @@ jobs:
           #define HIRSEL_ABI_SECTION ".hirsel_abi"
           #endif
           #define HIRSEL_ABI_TEXT \
-              static const char hirsel_abi[sizeof("hma_device_create stack (u32, u32, u32, u32, mut list u8) -> new hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle\nhma_device_destroy waits (take hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> ()\nhma_device_pull_capture stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_pull_null_consumed stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_push_playback stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, list u8) -> i32\nhma_device_start waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_device_stats stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_stop waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\n") - 1] \
-                  __attribute__((used, section(HIRSEL_ABI_SECTION))) = "hma_device_create stack (u32, u32, u32, u32, mut list u8) -> new hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle\nhma_device_destroy waits (take hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> ()\nhma_device_pull_capture stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_pull_null_consumed stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_push_playback stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, list u8) -> i32\nhma_device_start waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_device_stats stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_stop waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\n";
+              static const char hirsel_abi[sizeof("hma_backend_availability waits (mut list u8) -> i32\nhma_device_create stack (u32, u32, u32, u32, mut list u8) -> new hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle\nhma_device_destroy waits (take hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> ()\nhma_device_pull_capture stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_pull_null_consumed stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_push_playback stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, list u8) -> i32\nhma_device_start waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_device_stats stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_stop waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_enumerate_devices waits (u32, u32, mut list u8) -> i32\n") - 1] \
+                  __attribute__((used, section(HIRSEL_ABI_SECTION))) = "hma_backend_availability waits (mut list u8) -> i32\nhma_device_create stack (u32, u32, u32, u32, mut list u8) -> new hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle\nhma_device_destroy waits (take hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> ()\nhma_device_pull_capture stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_pull_null_consumed stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_push_playback stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, list u8) -> i32\nhma_device_start waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_device_stats stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_stop waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_enumerate_devices waits (u32, u32, mut list u8) -> i32\n";
           EOF
           FOREIGN_HEADER="$RUNNER_TEMP/native.h" ./build.sh
           nm -u native/aarch64-apple-darwin/libhirsel_miniaudio.a
@@ -69,6 +71,8 @@ jobs:
           #include <stdio.h>
           #include <string.h>
           #include <unistd.h>
+          int32_t hma_backend_availability(uint8_t *, uint64_t);
+          int32_t hma_enumerate_devices(uint32_t, uint32_t, uint8_t *, uint64_t);
           void *hma_device_create(uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *, uint64_t);
           void hma_device_destroy(void *);
           int32_t hma_device_start(void *);
@@ -76,6 +80,17 @@ jobs:
           int32_t hma_device_push_playback(void *, const uint8_t *, uint64_t);
           int32_t hma_device_stats(void *, uint8_t *, uint64_t);
           int main(void) {
+              uint32_t avail[6] = {0};
+              assert(hma_backend_availability((uint8_t *)avail, sizeof(avail)) == 0);
+              assert(avail[0] == 2); /* CoreAudio */
+              assert(avail[2] == 1); /* null_available */
+              assert(avail[3] == (avail[1] ? 2u : 0u));
+              printf("CoreAudio avail=%u playback=%u capture=%u\n", avail[1], avail[4], avail[5]);
+              uint8_t enum_buf[16 + 64 * 272];
+              assert(hma_enumerate_devices(0, 65, enum_buf, sizeof(enum_buf)) == -1);
+              assert(hma_enumerate_devices(0, 0, enum_buf, 16) == 0);
+              assert(hma_enumerate_devices(0, 64, enum_buf, sizeof(enum_buf)) == 0);
+              assert(hma_enumerate_devices(1, 64, enum_buf, sizeof(enum_buf)) == 0);
               uint8_t err[4] = {0};
               void *dev = hma_device_create(0, 2, 4096, 1, err, sizeof(err));
               assert(dev != NULL);
@@ -110,7 +125,7 @@ jobs:
           EOF
           clang -std=c11 -O2 -Wall -Wextra -Werror "$RUNNER_TEMP/smoke.c" \
             native/aarch64-apple-darwin/libhirsel_miniaudio.a \
-            -framework CoreAudio -framework AudioToolbox -o "$RUNNER_TEMP/smoke"
+            -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -o "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke"
       - name: Upload Darwin archive
         uses: actions/upload-artifact@v4
