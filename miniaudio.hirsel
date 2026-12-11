@@ -1,3 +1,5 @@
+//! Native 48 kHz audio playback and capture device API backed by miniaudio.
+
 /// Capability for native 48 kHz playback and capture.
 pub opaque type Audio {}
 
@@ -360,7 +362,7 @@ fn distance_gain(v: Voice, distance: f32) -> f32 noalloc {
     let lo = v.min_dist
     let hi = v.max_dist
     let d = if float.gt(hi, lo) {
-        std.float.clamp_f32(distance, lo, hi)
+        std.float.clamp(distance, lo, hi)
     } else {
         std.float.max_f32(lo, distance)
     }
@@ -500,7 +502,7 @@ fn render(
         } else {
             0.0
         }
-        let scaled = std.float.clamp_f32(fade, 0.0, 1.0)
+        let scaled = std.float.clamp(fade, 0.0, 1.0)
         gains(mut v, scaled * (1.0 - pan) * 0.5, scaled * (1.0 + pan) * 0.5)
     }
     for i in 0u64 .. frames {

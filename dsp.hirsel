@@ -1,3 +1,5 @@
+//! Replayable spatial audio DSP filters, biquads, panning, and mixing.
+
 pub opaque type LowPass {
     b0: f32,
     b1: f32,
@@ -161,7 +163,7 @@ pub fn direction_in(table: HrtfTable, azimuth: f32, elevation: f32) -> (u64, boo
     let angles = bytebuf.as_bytes(table.angles)
     let mut row = 0u64
     let mut row_dist = 1000.0f32
-    let el = std.float.clamp_f32(elevation, -40.0, 90.0)
+    let el = std.float.clamp(elevation, -40.0, 90.0)
     for i in 0u64 .. (list.len(rows) / 6) {
         let measured: i16 = list.word_le(rows, i * 6)
         let angle: f32 = float.from_int(measured)

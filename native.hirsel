@@ -1,3 +1,5 @@
+//! Low-level foreign function bindings to the contained miniaudio device backend.
+
 pub fn device_create(
     f: Foreign[miniaudio.Audio],
     mode: u32,
