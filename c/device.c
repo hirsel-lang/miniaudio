@@ -24,7 +24,7 @@ typedef struct {
 typedef struct {
     Ring playback, capture, consumed;
     uint32_t channels, stride, mode;
-    _Atomic uint64_t overruns_out, underruns_out, overruns_in, underruns_in, frames;
+    _Atomic uint64_t overruns_out, underruns_out, overruns_in, underruns_in, frames, stats_seq;
     bool use_null, running;
     _Atomic bool null_running;
     pthread_t null_thread;
@@ -63,8 +63,12 @@ static uint32_t playback(Device *d, void *data, uint32_t n)
 {
     uint32_t got = transfer(&d->playback, data, d->stride, n, false);
     memset((uint8_t *)data + (size_t)got * d->stride, 0, (size_t)(n - got) * d->stride);
+    uint64_t seq = atomic_load_explicit(&d->stats_seq, memory_order_relaxed);
+    atomic_store_explicit(&d->stats_seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
     atomic_fetch_add_explicit(&d->underruns_out, n - got, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->frames, n, memory_order_relaxed);
+    atomic_store_explicit(&d->stats_seq, seq + 2, memory_order_release);
     return got;
 }
 
@@ -72,7 +76,13 @@ static void capture(Device *d, const void *data, uint32_t n)
 {
     uint32_t got = transfer(&d->capture, (void *)data, d->stride, n, true);
     atomic_fetch_add_explicit(&d->overruns_in, n - got, memory_order_relaxed);
-    if (d->mode == Capture) atomic_fetch_add_explicit(&d->frames, n, memory_order_relaxed);
+    if (d->mode == Capture) {
+        uint64_t seq = atomic_load_explicit(&d->stats_seq, memory_order_relaxed);
+        atomic_store_explicit(&d->stats_seq, seq + 1, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        atomic_fetch_add_explicit(&d->frames, n, memory_order_relaxed);
+        atomic_store_explicit(&d->stats_seq, seq + 2, memory_order_release);
+    }
 }
 
 #if defined(__APPLE__)
@@ -127,6 +137,7 @@ void *hma_device_create(uint32_t mode, uint32_t channels, uint32_t ring_frames,
         d = calloc(1, sizeof(*d));
         if (d) {
             atomic_init(&d->frames, 0);
+            atomic_init(&d->stats_seq, 0);
             atomic_init(&d->underruns_out, 0);
             atomic_init(&d->overruns_out, 0);
             atomic_init(&d->underruns_in, 0);
@@ -221,12 +232,22 @@ int32_t hma_device_pull_null_consumed(void *ptr, uint8_t *pcm, uint64_t len)
 int32_t hma_device_stats(void *ptr, uint8_t *out, uint64_t len)
 {
     Device *d = ptr;
+    uint64_t underruns_out, frames;
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&d->stats_seq, memory_order_acquire);
+        if (s1 & 1u) continue;
+        underruns_out = atomic_load_explicit(&d->underruns_out, memory_order_relaxed);
+        frames = atomic_load_explicit(&d->frames, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&d->stats_seq, memory_order_relaxed);
+        if (s1 == s2) break;
+    }
     uint64_t stats[] = {
         atomic_load_explicit(&d->overruns_out, memory_order_relaxed),
-        atomic_load_explicit(&d->underruns_out, memory_order_relaxed),
+        underruns_out,
         atomic_load_explicit(&d->overruns_in, memory_order_relaxed),
         atomic_load_explicit(&d->underruns_in, memory_order_relaxed),
-        atomic_load_explicit(&d->frames, memory_order_relaxed),
+        frames,
     };
     if (len < sizeof(stats)) return BadArg;
     memcpy(out, stats, sizeof(stats));

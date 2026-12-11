@@ -27,6 +27,98 @@ jobs:
         hirsel fmt --check --signatures .
         hirsel pack . --frozen -o "$RUNNER_TEMP/miniaudio.hpkg"
 
+  darwin-archive:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build libhirsel_miniaudio.a and audit FFI-3 Mach-O rules
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/native.h" <<'EOF'
+          #include <stdint.h>
+
+          void * hma_device_create(uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *err_ptr, uint64_t err_len);
+          void hma_device_destroy(void *);
+          int32_t hma_device_pull_capture(void *, uint8_t *pcm_ptr, uint64_t pcm_len);
+          int32_t hma_device_pull_null_consumed(void *, uint8_t *pcm_ptr, uint64_t pcm_len);
+          int32_t hma_device_push_playback(void *, const uint8_t *pcm_ptr, uint64_t pcm_len);
+          int32_t hma_device_start(void *);
+          int32_t hma_device_stats(void *, uint8_t *out_ptr, uint64_t out_len);
+          int32_t hma_device_stop(void *);
+
+          #ifdef __APPLE__
+          #define HIRSEL_ABI_SECTION "__TEXT,__hirsel_abi"
+          #else
+          #define HIRSEL_ABI_SECTION ".hirsel_abi"
+          #endif
+          #define HIRSEL_ABI_TEXT \
+              static const char hirsel_abi[sizeof("hma_device_create stack (u32, u32, u32, u32, mut list u8) -> new hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle\nhma_device_destroy waits (take hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> ()\nhma_device_pull_capture stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_pull_null_consumed stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_push_playback stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, list u8) -> i32\nhma_device_start waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_device_stats stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_stop waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\n") - 1] \
+                  __attribute__((used, section(HIRSEL_ABI_SECTION))) = "hma_device_create stack (u32, u32, u32, u32, mut list u8) -> new hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle\nhma_device_destroy waits (take hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> ()\nhma_device_pull_capture stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_pull_null_consumed stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_push_playback stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, list u8) -> i32\nhma_device_start waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\nhma_device_stats stack (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle, mut list u8) -> i32\nhma_device_stop waits (handle hirsel%2Eai%2Fminiaudio@1/miniaudio/DeviceHandle) -> i32\n";
+          EOF
+          FOREIGN_HEADER="$RUNNER_TEMP/native.h" ./build.sh
+          nm -u native/aarch64-apple-darwin/libhirsel_miniaudio.a
+      - name: Smoke test libhirsel_miniaudio.a on Darwin
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/smoke.c" <<'EOF'
+          #include <assert.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <unistd.h>
+          void *hma_device_create(uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *, uint64_t);
+          void hma_device_destroy(void *);
+          int32_t hma_device_start(void *);
+          int32_t hma_device_stop(void *);
+          int32_t hma_device_push_playback(void *, const uint8_t *, uint64_t);
+          int32_t hma_device_stats(void *, uint8_t *, uint64_t);
+          int main(void) {
+              uint8_t err[4] = {0};
+              void *dev = hma_device_create(0, 2, 4096, 1, err, sizeof(err));
+              assert(dev != NULL);
+              assert(hma_device_start(dev) == 0);
+              float pcm[512] = {0};
+              for (int i = 0; i < 16; ++i) {
+                  assert(hma_device_push_playback(dev, (const uint8_t *)pcm, sizeof(pcm)) >= 0);
+                  uint64_t stats[5] = {0};
+                  assert(hma_device_stats(dev, (uint8_t *)stats, sizeof(stats)) == 0);
+                  /* Seqlock invariant: underruns_out <= frames always. */
+                  assert(stats[1] <= stats[4]);
+                  usleep(1000);
+              }
+              assert(hma_device_stop(dev) == 0);
+              hma_device_destroy(dev);
+              /* Also exercise CoreAudio host_start/stop path if runner has an output device. */
+              void *hw = hma_device_create(0, 2, 8192, 0, err, sizeof(err));
+              assert(hw != NULL);
+              int32_t rc = hma_device_start(hw);
+              printf("CoreAudio host_start rc=%d\n", rc);
+              if (rc == 0) {
+                  usleep(50000);
+                  uint64_t stats[5] = {0};
+                  assert(hma_device_stats(hw, (uint8_t *)stats, sizeof(stats)) == 0);
+                  assert(stats[1] <= stats[4]);
+                  assert(hma_device_stop(hw) == 0);
+              }
+              hma_device_destroy(hw);
+              puts("Darwin miniaudio smoke passed");
+              return 0;
+          }
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror "$RUNNER_TEMP/smoke.c" \
+            native/aarch64-apple-darwin/libhirsel_miniaudio.a \
+            -framework CoreAudio -framework AudioToolbox -o "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke"
+      - name: Upload Darwin archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: libhirsel_miniaudio-aarch64-apple-darwin
+          path: native/aarch64-apple-darwin/libhirsel_miniaudio.a
+          if-no-files-found: error
+
   darwin:
     runs-on: macos-26
     # Darwin keeps its own release pin until a qualified release ships a Darwin asset (G-49).

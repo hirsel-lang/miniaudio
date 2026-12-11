@@ -1,87 +1,511 @@
+#include <AudioToolbox/AudioConverter.h>
 #include <AudioToolbox/AudioQueue.h>
 #include <CoreAudio/AudioHardware.h>
+#include <dispatch/dispatch.h>
+
+enum {
+    QueueBuffers = 4,
+    QueueMinFrames = 1024,
+    QueueBtMinFrames = 2048,
+    QueueMaxFrames = 4096,
+    RouteRetryCount = 5,
+};
+
+typedef struct Host Host;
 
 typedef struct {
-    AudioQueueRef output, input;
-} Host;
+    Device *device;
+    Host *host;
+    AudioQueueRef queue;
+    AudioConverterRef converter;
+    uint8_t *scratch;
+    uint32_t scratch_frames;
+    double hw_rate;
+    bool input;
+    bool running_listener;
+    _Atomic bool stopping;
+} Stream;
 
-static void queue_output(void *data, AudioQueueRef queue, AudioQueueBufferRef buffer)
+struct Host {
+    Device *device;
+    Stream output, input;
+    dispatch_queue_t callback_queue;
+    dispatch_queue_t route_queue;
+    pthread_mutex_t lock;
+    bool lock_ready;
+    bool output_route_listener;
+    bool input_route_listener;
+    _Atomic bool stopping;
+    _Atomic bool restart_output;
+    _Atomic bool restart_input;
+};
+
+static void schedule_restart(Device *d, Host *host, bool input);
+
+static AudioStreamBasicDescription make_pcm_asbd(double sample_rate, uint32_t channels,
+                                                 uint32_t stride)
 {
-    Device *d = data;
-    uint32_t frames = buffer->mAudioDataBytesCapacity / d->stride;
-    playback(d, buffer->mAudioData, frames);
-    buffer->mAudioDataByteSize = frames * d->stride;
-    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+    AudioStreamBasicDescription fmt = {
+        .mSampleRate = sample_rate,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = stride,
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = stride,
+        .mChannelsPerFrame = channels,
+        .mBitsPerChannel = 32,
+    };
+    return fmt;
 }
 
-static void queue_input(void *data, AudioQueueRef queue, AudioQueueBufferRef buffer,
-                        const AudioTimeStamp *time, UInt32 packets,
-                        const AudioStreamPacketDescription *description)
+static bool query_default_device(bool input, AudioDeviceID *out_id, double *out_rate,
+                                 uint32_t *out_buf_frames, uint32_t *out_transport)
 {
-    (void)time;
-    (void)packets;
-    (void)description;
-    Device *d = data;
-    uint32_t bytes = buffer->mAudioDataByteSize;
-    if (bytes <= buffer->mAudioDataBytesCapacity)
-        capture(d, buffer->mAudioData, bytes / d->stride);
-    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
-}
-
-static bool has_default_device(bool input)
-{
-    AudioObjectPropertyAddress address = {
-        input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+    AudioObjectPropertyAddress def_addr = {
+        input ? kAudioHardwarePropertyDefaultInputDevice
+              : kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
     };
     AudioDeviceID id = kAudioObjectUnknown;
     UInt32 size = sizeof(id);
-    return AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL,
-                                      &size, &id) == 0 && id != kAudioObjectUnknown;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &def_addr, 0, NULL,
+                                   &size, &id) != 0 || id == kAudioObjectUnknown) {
+        return false;
+    }
+
+    AudioObjectPropertyScope scope =
+        input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
+
+    Float64 rate = (Float64)Rate;
+    AudioObjectPropertyAddress rate_addr = {
+        kAudioDevicePropertyNominalSampleRate, scope, kAudioObjectPropertyElementMain,
+    };
+    size = sizeof(rate);
+    if (AudioObjectGetPropertyData(id, &rate_addr, 0, NULL, &size, &rate) != 0) {
+        rate_addr.mScope = kAudioObjectPropertyScopeGlobal;
+        size = sizeof(rate);
+        if (AudioObjectGetPropertyData(id, &rate_addr, 0, NULL, &size, &rate) != 0)
+            rate = (Float64)Rate;
+    }
+    if (rate < 8000.0 || rate > 384000.0) rate = (Float64)Rate;
+
+    UInt32 buf_frames = 512;
+    AudioObjectPropertyAddress buf_addr = {
+        kAudioDevicePropertyBufferFrameSize, scope, kAudioObjectPropertyElementMain,
+    };
+    size = sizeof(buf_frames);
+    if (AudioObjectGetPropertyData(id, &buf_addr, 0, NULL, &size, &buf_frames) != 0 ||
+        buf_frames == 0) {
+        buf_addr.mScope = kAudioObjectPropertyScopeGlobal;
+        size = sizeof(buf_frames);
+        if (AudioObjectGetPropertyData(id, &buf_addr, 0, NULL, &size, &buf_frames) != 0 ||
+            buf_frames == 0) {
+            buf_frames = 512;
+        }
+    }
+
+    UInt32 transport = 0;
+    AudioObjectPropertyAddress trans_addr = {
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    size = sizeof(transport);
+    if (AudioObjectGetPropertyData(id, &trans_addr, 0, NULL, &size, &transport) != 0)
+        transport = 0;
+
+    if (out_id) *out_id = id;
+    if (out_rate) *out_rate = (double)rate;
+    if (out_buf_frames) *out_buf_frames = (uint32_t)buf_frames;
+    if (out_transport) *out_transport = (uint32_t)transport;
+    return true;
 }
 
-static bool open_queue(Device *d, AudioQueueRef *queue, bool input)
+static uint32_t compute_buffer_frames(double hw_rate, uint32_t dev_buf, uint32_t transport)
 {
-    if (!has_default_device(input)) return false;
-    AudioStreamBasicDescription format = {
-        .mSampleRate = Rate,
-        .mFormatID = kAudioFormatLinearPCM,
-        .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-        .mBytesPerPacket = d->stride,
-        .mFramesPerPacket = 1,
-        .mBytesPerFrame = d->stride,
-        .mChannelsPerFrame = d->channels,
-        .mBitsPerChannel = 32,
-    };
-    OSStatus status = input ?
-        AudioQueueNewInput(&format, queue_input, d, NULL, NULL, 0, queue) :
-        AudioQueueNewOutput(&format, queue_output, d, NULL, NULL, 0, queue);
-    if (status != 0) return false;
-    for (unsigned i = 0; i < 3; ++i) {
-        AudioQueueBufferRef buffer;
-        if (AudioQueueAllocateBuffer(*queue, Period * d->stride, &buffer) != 0) return false;
+    bool is_bt = transport == kAudioDeviceTransportTypeBluetooth ||
+                 transport == kAudioDeviceTransportTypeBluetoothLE;
+    uint32_t base_48k = is_bt ? QueueBtMinFrames : QueueMinFrames;
+    uint32_t scaled = (uint32_t)((double)base_48k * hw_rate / (double)Rate + 0.5);
+    /* Round up to a 64-frame multiple. */
+    scaled = (scaled + 63u) & ~63u;
+    uint32_t hal_min = dev_buf <= QueueMaxFrames / 2 ? dev_buf * 2u : QueueMaxFrames;
+    uint32_t frames = scaled > hal_min ? scaled : hal_min;
+    if (frames < 512u) frames = 512u;
+    if (frames > QueueMaxFrames) frames = QueueMaxFrames;
+    return frames;
+}
+
+static OSStatus output_conv_proc(AudioConverterRef converter, UInt32 *io_packets,
+                                 AudioBufferList *io_data,
+                                 AudioStreamPacketDescription **out_desc, void *user)
+{
+    (void)converter;
+    (void)out_desc;
+    Stream *s = user;
+    Device *d = s->device;
+    uint32_t n = *io_packets;
+    if (n > s->scratch_frames) n = s->scratch_frames;
+    playback(d, s->scratch, n);
+    io_data->mNumberBuffers = 1;
+    io_data->mBuffers[0].mNumberChannels = d->channels;
+    io_data->mBuffers[0].mData = s->scratch;
+    io_data->mBuffers[0].mDataByteSize = n * d->stride;
+    *io_packets = n;
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *data;
+    uint32_t remaining;
+    uint32_t channels;
+    uint32_t stride;
+} InputConvCtx;
+
+static OSStatus input_conv_proc(AudioConverterRef converter, UInt32 *io_packets,
+                                AudioBufferList *io_data,
+                                AudioStreamPacketDescription **out_desc, void *user)
+{
+    (void)converter;
+    (void)out_desc;
+    InputConvCtx *ctx = user;
+    if (ctx->remaining == 0) {
+        *io_packets = 0;
+        io_data->mNumberBuffers = 1;
+        io_data->mBuffers[0].mNumberChannels = ctx->channels;
+        io_data->mBuffers[0].mData = NULL;
+        io_data->mBuffers[0].mDataByteSize = 0;
+        return 0;
+    }
+    uint32_t n = *io_packets;
+    if (n > ctx->remaining) n = ctx->remaining;
+    io_data->mNumberBuffers = 1;
+    io_data->mBuffers[0].mNumberChannels = ctx->channels;
+    io_data->mBuffers[0].mData = (void *)ctx->data;
+    io_data->mBuffers[0].mDataByteSize = n * ctx->stride;
+    ctx->data += (size_t)n * ctx->stride;
+    ctx->remaining -= n;
+    *io_packets = n;
+    return 0;
+}
+
+static void handle_output_buffer(Stream *s, AudioQueueRef queue, AudioQueueBufferRef buffer)
+{
+    Host *host = s->host;
+    if (atomic_load_explicit(&s->stopping, memory_order_acquire) ||
+        atomic_load_explicit(&host->stopping, memory_order_acquire)) {
+        return;
+    }
+    Device *d = s->device;
+    uint32_t frames = buffer->mAudioDataBytesCapacity / d->stride;
+    if (s->converter) {
+        UInt32 out_packets = frames;
+        AudioBufferList abl = {
+            .mNumberBuffers = 1,
+            .mBuffers = { {
+                .mNumberChannels = d->channels,
+                .mDataByteSize = frames * d->stride,
+                .mData = buffer->mAudioData,
+            } },
+        };
+        OSStatus cst = AudioConverterFillComplexBuffer(
+            s->converter, output_conv_proc, s, &out_packets, &abl, NULL);
+        uint32_t done = (cst == 0 && out_packets <= frames) ? out_packets : 0u;
+        if (done < frames) {
+            memset((uint8_t *)buffer->mAudioData + (size_t)done * d->stride, 0,
+                   (size_t)(frames - done) * d->stride);
+        }
+    } else {
+        playback(d, buffer->mAudioData, frames);
+    }
+    buffer->mAudioDataByteSize = frames * d->stride;
+    OSStatus st = AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+    if (st != 0 &&
+        !atomic_load_explicit(&s->stopping, memory_order_acquire) &&
+        !atomic_load_explicit(&host->stopping, memory_order_acquire)) {
+        schedule_restart(d, host, false);
+    }
+}
+
+static void handle_input_buffer(Stream *s, AudioQueueRef queue, AudioQueueBufferRef buffer)
+{
+    Host *host = s->host;
+    if (atomic_load_explicit(&s->stopping, memory_order_acquire) ||
+        atomic_load_explicit(&host->stopping, memory_order_acquire)) {
+        return;
+    }
+    Device *d = s->device;
+    uint32_t bytes = buffer->mAudioDataByteSize;
+    if (bytes <= buffer->mAudioDataBytesCapacity) {
+        uint32_t in_frames = bytes / d->stride;
+        if (s->converter && in_frames > 0) {
+            InputConvCtx ctx = {
+                .data = buffer->mAudioData,
+                .remaining = in_frames,
+                .channels = d->channels,
+                .stride = d->stride,
+            };
+            while (ctx.remaining > 0) {
+                UInt32 out_packets = s->scratch_frames;
+                AudioBufferList abl = {
+                    .mNumberBuffers = 1,
+                    .mBuffers = { {
+                        .mNumberChannels = d->channels,
+                        .mDataByteSize = s->scratch_frames * d->stride,
+                        .mData = s->scratch,
+                    } },
+                };
+                OSStatus cst = AudioConverterFillComplexBuffer(
+                    s->converter, input_conv_proc, &ctx, &out_packets, &abl, NULL);
+                if (out_packets > 0 && out_packets <= s->scratch_frames)
+                    capture(d, s->scratch, out_packets);
+                if (cst != 0 || out_packets == 0) break;
+            }
+        } else if (in_frames > 0) {
+            capture(d, buffer->mAudioData, in_frames);
+        }
+    }
+    OSStatus st = AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+    if (st != 0 &&
+        !atomic_load_explicit(&s->stopping, memory_order_acquire) &&
+        !atomic_load_explicit(&host->stopping, memory_order_acquire)) {
+        schedule_restart(d, host, true);
+    }
+}
+
+static void queue_running_listener(void *data, AudioQueueRef queue, AudioQueuePropertyID prop)
+{
+    if (prop != kAudioQueueProperty_IsRunning) return;
+    Stream *s = data;
+    Host *host = s->host;
+    if (atomic_load_explicit(&s->stopping, memory_order_acquire) ||
+        atomic_load_explicit(&host->stopping, memory_order_acquire)) {
+        return;
+    }
+    UInt32 running = 1;
+    UInt32 size = sizeof(running);
+    if (AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &running, &size) == 0 &&
+        running == 0) {
+        schedule_restart(s->device, host, s->input);
+    }
+}
+
+static void close_stream(Host *host, Stream *s)
+{
+    atomic_store_explicit(&s->stopping, true, memory_order_release);
+    AudioQueueRef q = s->queue;
+    s->queue = NULL;
+    if (q) {
+        if (s->running_listener) {
+            AudioQueueRemovePropertyListener(q, kAudioQueueProperty_IsRunning,
+                                             queue_running_listener, s);
+            s->running_listener = false;
+        }
+        AudioQueueStop(q, true);
+        AudioQueueDispose(q, true);
+    }
+    if (host->callback_queue) {
+        dispatch_sync(host->callback_queue, ^{});
+    }
+    if (s->converter) {
+        AudioConverterDispose(s->converter);
+        s->converter = NULL;
+    }
+    free(s->scratch);
+    s->scratch = NULL;
+    s->scratch_frames = 0;
+}
+
+static bool open_and_start_stream(Device *d, Host *host, Stream *s, bool input)
+{
+    double hw_rate = (double)Rate;
+    uint32_t dev_buf = 512u;
+    uint32_t transport = 0u;
+    if (!query_default_device(input, NULL, &hw_rate, &dev_buf, &transport))
+        return false;
+
+    s->device = d;
+    s->host = host;
+    s->input = input;
+    s->hw_rate = hw_rate;
+    s->queue = NULL;
+    s->converter = NULL;
+    s->scratch = NULL;
+    s->scratch_frames = 0;
+    s->running_listener = false;
+    atomic_store_explicit(&s->stopping, false, memory_order_release);
+
+    uint32_t buf_frames = compute_buffer_frames(hw_rate, dev_buf, transport);
+    AudioStreamBasicDescription hw_fmt = make_pcm_asbd(hw_rate, d->channels, d->stride);
+    AudioStreamBasicDescription ring_fmt = make_pcm_asbd((double)Rate, d->channels, d->stride);
+
+    double diff = hw_rate - (double)Rate;
+    if (diff <= -1.0 || diff >= 1.0) {
+        OSStatus cst = input
+            ? AudioConverterNew(&hw_fmt, &ring_fmt, &s->converter)
+            : AudioConverterNew(&ring_fmt, &hw_fmt, &s->converter);
+        if (cst != 0 || !s->converter) {
+            close_stream(host, s);
+            return false;
+        }
+        uint32_t est = (uint32_t)((double)buf_frames * (double)Rate / hw_rate + 64.0);
+        if (est < 1024u) est = 1024u;
+        if (est > 8192u) est = 8192u;
+        s->scratch_frames = est;
+        s->scratch = calloc(s->scratch_frames, d->stride);
+        if (!s->scratch) {
+            close_stream(host, s);
+            return false;
+        }
+    }
+
+    OSStatus status = input
+        ? AudioQueueNewInputWithDispatchQueue(
+              &s->queue, &hw_fmt, 0, host->callback_queue,
+              ^(AudioQueueRef q, AudioQueueBufferRef buf, const AudioTimeStamp *ts,
+                UInt32 packets, const AudioStreamPacketDescription *desc) {
+                  (void)ts;
+                  (void)packets;
+                  (void)desc;
+                  handle_input_buffer(s, q, buf);
+              })
+        : AudioQueueNewOutputWithDispatchQueue(
+              &s->queue, &hw_fmt, 0, host->callback_queue,
+              ^(AudioQueueRef q, AudioQueueBufferRef buf) {
+                  handle_output_buffer(s, q, buf);
+              });
+    if (status != 0 || !s->queue) {
+        s->queue = NULL;
+        close_stream(host, s);
+        return false;
+    }
+
+    if (AudioQueueAddPropertyListener(s->queue, kAudioQueueProperty_IsRunning,
+                                      queue_running_listener, s) == 0) {
+        s->running_listener = true;
+    }
+
+    for (unsigned i = 0; i < QueueBuffers; ++i) {
+        AudioQueueBufferRef buffer = NULL;
+        if (AudioQueueAllocateBuffer(s->queue, buf_frames * d->stride, &buffer) != 0) {
+            close_stream(host, s);
+            return false;
+        }
         if (!input) {
             memset(buffer->mAudioData, 0, buffer->mAudioDataBytesCapacity);
             buffer->mAudioDataByteSize = buffer->mAudioDataBytesCapacity;
         }
-        if (AudioQueueEnqueueBuffer(*queue, buffer, 0, NULL) != 0) return false;
+        if (AudioQueueEnqueueBuffer(s->queue, buffer, 0, NULL) != 0) {
+            close_stream(host, s);
+            return false;
+        }
+    }
+
+    if (!input) {
+        (void)AudioQueuePrime(s->queue, 0, NULL);
+    }
+    if (AudioQueueStart(s->queue, NULL) != 0) {
+        close_stream(host, s);
+        return false;
     }
     return true;
 }
 
-static void close_queue(AudioQueueRef queue)
+static void restart_stream(Device *d, Host *host, bool input)
 {
-    if (queue) {
-        AudioQueueStop(queue, true);
-        AudioQueueDispose(queue, true);
+    pthread_mutex_lock(&host->lock);
+    _Atomic bool *flag = input ? &host->restart_input : &host->restart_output;
+    atomic_store_explicit(flag, false, memory_order_release);
+    if (!atomic_load_explicit(&host->stopping, memory_order_acquire)) {
+        Stream *s = input ? &host->input : &host->output;
+        close_stream(host, s);
+        const struct timespec retry_delay = { .tv_nsec = 50000000LL };
+        for (unsigned attempt = 0; attempt < RouteRetryCount; ++attempt) {
+            if (atomic_load_explicit(&host->stopping, memory_order_acquire)) break;
+            if (open_and_start_stream(d, host, s, input)) break;
+            nanosleep(&retry_delay, NULL);
+        }
     }
+    pthread_mutex_unlock(&host->lock);
+}
+
+static void schedule_restart(Device *d, Host *host, bool input)
+{
+    if (atomic_load_explicit(&host->stopping, memory_order_acquire)) return;
+    _Atomic bool *flag = input ? &host->restart_input : &host->restart_output;
+    if (atomic_exchange_explicit(flag, true, memory_order_acq_rel)) return;
+    dispatch_async(host->route_queue, ^{
+        restart_stream(d, host, input);
+    });
+}
+
+static OSStatus route_changed_listener(AudioObjectID obj, UInt32 n_addrs,
+                                       const AudioObjectPropertyAddress *addrs, void *data)
+{
+    (void)obj;
+    Host *host = data;
+    if (atomic_load_explicit(&host->stopping, memory_order_acquire)) return 0;
+    for (UInt32 i = 0; i < n_addrs; ++i) {
+        if (addrs[i].mSelector == kAudioHardwarePropertyDefaultOutputDevice &&
+            host->device->mode != Capture) {
+            schedule_restart(host->device, host, false);
+        } else if (addrs[i].mSelector == kAudioHardwarePropertyDefaultInputDevice &&
+                   host->device->mode != Playback) {
+            schedule_restart(host->device, host, true);
+        }
+    }
+    return 0;
 }
 
 static void host_stop(Device *d)
 {
     Host *host = d->host;
-    close_queue(host->output);
-    close_queue(host->input);
+    if (!host) return;
+    atomic_store_explicit(&host->stopping, true, memory_order_release);
+
+    if (host->output_route_listener) {
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr,
+                                          route_changed_listener, host);
+        host->output_route_listener = false;
+    }
+    if (host->input_route_listener) {
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr,
+                                          route_changed_listener, host);
+        host->input_route_listener = false;
+    }
+
+    if (host->route_queue) {
+        dispatch_sync(host->route_queue, ^{});
+    }
+
+    if (host->lock_ready) pthread_mutex_lock(&host->lock);
+    close_stream(host, &host->output);
+    close_stream(host, &host->input);
+    if (host->lock_ready) pthread_mutex_unlock(&host->lock);
+
+    if (host->route_queue) {
+        dispatch_release(host->route_queue);
+        host->route_queue = NULL;
+    }
+    if (host->callback_queue) {
+        dispatch_release(host->callback_queue);
+        host->callback_queue = NULL;
+    }
+    if (host->lock_ready) {
+        pthread_mutex_destroy(&host->lock);
+        host->lock_ready = false;
+    }
     free(host);
     d->host = NULL;
 }
@@ -90,11 +514,60 @@ static bool host_start(Device *d)
 {
     Host *host = calloc(1, sizeof(*host));
     if (!host) return false;
+    host->device = d;
+    atomic_init(&host->stopping, false);
+    atomic_init(&host->restart_output, false);
+    atomic_init(&host->restart_input, false);
+    atomic_init(&host->output.stopping, false);
+    atomic_init(&host->input.stopping, false);
     d->host = host;
-    bool ok = (d->mode == Capture || open_queue(d, &host->output, false)) &&
-              (d->mode == Playback || open_queue(d, &host->input, true)) &&
-              (!host->output || AudioQueueStart(host->output, NULL) == 0) &&
-              (!host->input || AudioQueueStart(host->input, NULL) == 0);
-    if (!ok) host_stop(d);
-    return ok;
+
+    if (pthread_mutex_init(&host->lock, NULL) != 0) {
+        host_stop(d);
+        return false;
+    }
+    host->lock_ready = true;
+
+    host->callback_queue =
+        dispatch_queue_create("ai.hirsel.miniaudio.coreaudio", DISPATCH_QUEUE_SERIAL);
+    host->route_queue =
+        dispatch_queue_create("ai.hirsel.miniaudio.route", DISPATCH_QUEUE_SERIAL);
+    if (!host->callback_queue || !host->route_queue) {
+        host_stop(d);
+        return false;
+    }
+    dispatch_set_target_queue(
+        host->callback_queue,
+        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+
+    bool ok = (d->mode == Capture || open_and_start_stream(d, host, &host->output, false)) &&
+              (d->mode == Playback || open_and_start_stream(d, host, &host->input, true));
+    if (!ok) {
+        host_stop(d);
+        return false;
+    }
+
+    if (d->mode != Capture) {
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                           route_changed_listener, host) == 0) {
+            host->output_route_listener = true;
+        }
+    }
+    if (d->mode != Playback) {
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain,
+        };
+        if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                           route_changed_listener, host) == 0) {
+            host->input_route_listener = true;
+        }
+    }
+    return true;
 }
