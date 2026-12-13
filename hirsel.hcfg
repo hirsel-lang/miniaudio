@@ -30,7 +30,7 @@ pkg_v1.Package(
                     ArchiveFile(
                         target: "x86_64-unknown-linux-gnu",
                         file: "native/x86_64-unknown-linux-gnu/libhirsel_miniaudio.a",
-                        sha256: "ae6a4be219047d9f8ade026f157766dc62f1f94bd835220d7b986d14bb4c13e7",
+                        sha256: "d19134bf70b7946d2d7b9bafd28f27e16eca27e863d5388a511b159e2d39431e",
                         system: Some(["pipewire-0.3"]),
                     ),
                     ArchiveFile(

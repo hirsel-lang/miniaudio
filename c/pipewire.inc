@@ -1,8 +1,17 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
 #include <stdio.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static bool pw_has_client_conf(void)
+{
+    return syscall(SYS_faccessat, AT_FDCWD, "/usr/share/pipewire/client.conf", R_OK, 0) == 0 ||
+           syscall(SYS_faccessat, AT_FDCWD, "/etc/pipewire/client.conf", R_OK, 0) == 0;
+}
 
 typedef struct {
     Device *device;
@@ -114,6 +123,7 @@ static void host_stop(Device *d)
 
 static bool host_start(Device *d)
 {
+    if (!pw_has_client_conf()) return false;
     Host *host = calloc(1, sizeof(*host));
     if (!host) return false;
     d->host = host;
@@ -346,6 +356,7 @@ static void host_query_devices(HostDeviceQuery *q)
 {
     q->host_backend = BackendPipeWire;
     q->host_reachable = false;
+    if (!pw_has_client_conf()) return;
 
     PwEnumCtx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return;

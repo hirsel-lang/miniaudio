@@ -593,3 +593,24 @@ fn law_headless_enumeration_repeated_and_null_safe(
     miniaudio.close_device(take dev)
     Ok(())
 }
+
+/// Law 13 (Null backend direct lifecycle): opening, starting, pushing to, and
+/// stopping a null-backend device succeeds cleanly across Playback, Capture,
+/// and Duplex modes without requiring host audio hardware or daemon config.
+/// Catches: accidental host-backend probing on the null path or broken
+/// start/stop/stats lifecycle for null devices.
+@test
+fn law_null_backend_clean_init_and_lifecycle(
+    f: Foreign[miniaudio.Audio],
+) -> Result[(), miniaudio.Error] waits {
+    let modes: List[miniaudio.DeviceMode] = [Playback, Capture, Duplex]
+    for i in 0u64 .. list.len(modes) {
+        let mut dev = miniaudio.open_device(f, modes[i], 2, 256, true)?
+        miniaudio.start_device(mut dev)?
+        let stats = miniaudio.device_stats(dev)?
+        assert(stats.playback_underruns <= stats.callback_frames_total)
+        miniaudio.stop_device(mut dev)?
+        miniaudio.close_device(take dev)
+    }
+    Ok(())
+}
