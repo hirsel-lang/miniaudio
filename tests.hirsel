@@ -614,3 +614,127 @@ fn law_null_backend_clean_init_and_lifecycle(
     }
     Ok(())
 }
+
+@test
+fn law_named_target_validation(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] waits {
+    match miniaudio.open_device_on(f, Playback, Id("sink"), 2, 256, true) {
+        Error(BadArg) => {},
+        _ => assert(false),
+    }
+    match miniaudio.open_device_on(f, Duplex, Id("sink"), 2, 256, false) {
+        Error(BadArg) => {},
+        _ => assert(false),
+    }
+    match miniaudio.open_device_on(f, Capture, Id(""), 1, 256, false) {
+        Error(BadArg) => {},
+        _ => assert(false),
+    }
+    match miniaudio.open_device_on(f, Playback, Id("sink\x00extra"), 2, 256, false) {
+        Error(BadArg) => {},
+        _ => assert(false),
+    }
+    let mut dev = miniaudio.open_device_on(f, Duplex, SystemDefault, 2, 256, true)?
+    assert(miniaudio.device_state(dev) == Stopped)
+    miniaudio.start_device(mut dev)?
+    assert(miniaudio.device_state(dev) == Running)
+    miniaudio.stop_device(mut dev)?
+    assert(miniaudio.device_state(dev) == Stopped)
+    Ok(())
+}
+
+@test
+fn law_named_capture_is_lazy(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] waits {
+    let mut dev = miniaudio.open_device_on(f, Capture, Id("hma-test-absent"), 1, 256, false)?
+    assert(miniaudio.device_state(dev) == Stopped)
+    let mut buf = zero_bytes(256)
+    assert(miniaudio.pull_capture(mut dev, mut buf)? == 0)
+    let ins = miniaudio.list_capture_devices(f, 2)?
+    if virtual_pair(ins, "hma-test-source", "hma-default-source") {
+        match miniaudio.start_device(mut dev) {
+            Error(Unknown(-6)) => {},
+            _ => assert(false),
+        }
+        assert(miniaudio.device_state(dev) == Stopped)
+        assert(miniaudio.pull_capture(mut dev, mut buf)? == 0)
+    }
+    assert(miniaudio.device_stats(dev)?.callback_frames_total == 0)
+    Ok(())
+}
+
+fn virtual_pair(devices: miniaudio.DeviceList, target: String, other: String) -> bool {
+    if devices.backend != PipeWire || devices.total_found != 2 || list.len(devices.devices) != 2 {
+        return false
+    }
+    let mut selected = false
+    let mut fallback = false
+    for i in 0u64 .. 2 {
+        let d = devices.devices[i]
+        if d.id == target && !d.is_default {
+            selected = true
+        }
+        if d.id == other && d.is_default {
+            fallback = true
+        }
+    }
+    selected && fallback
+}
+
+// The private graph owner observes both links, then removes both selected nodes.
+@test
+fn law_virtual_named_unplug(
+    f: Foreign[miniaudio.Audio],
+    c: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    let outs = miniaudio.list_playback_devices(f, 2)?
+    let ins = miniaudio.list_capture_devices(f, 2)?
+    if !virtual_pair(outs, "hma-test-sink", "hma-default-sink")
+        || !virtual_pair(ins, "hma-test-source", "hma-default-source") {
+        return Ok(())
+    }
+    let mut wrong = miniaudio.open_device_on(f, Capture, Id("hma-test-sink"), 2, 256, false)?
+    match miniaudio.start_device(mut wrong) {
+        Error(Unknown(-6)) => {},
+        _ => assert(false),
+    }
+    assert(miniaudio.device_stats(wrong)?.callback_frames_total == 0)
+    let mut out = miniaudio.open_device_on(f, Playback, Id("hma-test-sink"), 2, 4096, false)?
+    let mut inp = miniaudio.open_device_on(f, Capture, Id("hma-test-source"), 2, 4096, false)?
+    miniaudio.start_device(mut out)?
+    miniaudio.start_device(mut inp)?
+    assert(miniaudio.device_state(out) == Running && miniaudio.device_state(inp) == Running)
+    let mut pcm = zero_bytes(512)
+    assert(miniaudio.push_playback(mut out, pcm)? > 0)
+    let mut polls: u64 = 0
+    while polls < 500
+        && (miniaudio.device_state(out) != Lost || miniaudio.device_state(inp) != Lost) {
+        std.clock.sleep_ns(c, 10_000_000)
+        polls = polls + 1
+    }
+    assert(miniaudio.device_state(out) == Lost && miniaudio.device_state(inp) == Lost)
+    let played = miniaudio.device_stats(out)?.callback_frames_total
+    let recorded = miniaudio.device_stats(inp)?.callback_frames_total
+    assert(played > 0 && recorded > 0)
+    std.clock.sleep_ns(c, 250_000_000)
+    assert(miniaudio.device_stats(out)?.callback_frames_total == played)
+    assert(miniaudio.device_stats(inp)?.callback_frames_total == recorded)
+    match miniaudio.pull_capture(mut inp, mut pcm) {
+        Error(InvalidState) => {},
+        _ => assert(false),
+    }
+    match miniaudio.push_playback(mut out, pcm) {
+        Error(InvalidState) => {},
+        _ => assert(false),
+    }
+    match miniaudio.start_device(mut inp) {
+        Error(InvalidState) => {},
+        _ => assert(false),
+    }
+    miniaudio.stop_device(mut inp)?
+    assert(miniaudio.device_state(inp) == Stopped)
+    assert(miniaudio.pull_capture(mut inp, mut pcm)? == 0)
+    match miniaudio.start_device(mut inp) {
+        Error(Unknown(-6)) => {},
+        _ => assert(false),
+    }
+    Ok(())
+}

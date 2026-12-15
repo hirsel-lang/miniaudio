@@ -25,7 +25,7 @@ typedef struct {
     uint32_t scratch_frames;
     double hw_rate;
     bool input;
-    bool running_listener;
+    bool running_listener, device_listener;
     _Atomic bool stopping;
 } Stream;
 
@@ -36,6 +36,9 @@ struct Host {
     dispatch_queue_t route_queue;
     pthread_mutex_t lock;
     bool lock_ready;
+    CFStringRef uid;
+    AudioDeviceID selected;
+    bool alive_listener;
     bool output_route_listener;
     bool input_route_listener;
     _Atomic bool stopping;
@@ -61,22 +64,66 @@ static AudioStreamBasicDescription make_pcm_asbd(double sample_rate, uint32_t ch
     return fmt;
 }
 
-static bool query_default_device(bool input, AudioDeviceID *out_id, double *out_rate,
-                                 uint32_t *out_buf_frames, uint32_t *out_transport)
-{
-    AudioObjectPropertyAddress def_addr = {
-        input ? kAudioHardwarePropertyDefaultInputDevice
-              : kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain,
-    };
-    AudioDeviceID id = kAudioObjectUnknown;
-    UInt32 size = sizeof(id);
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &def_addr, 0, NULL,
-                                   &size, &id) != 0 || id == kAudioObjectUnknown) {
-        return false;
-    }
+static AudioDeviceID query_default_device_id(bool input);
+static uint32_t query_device_channels(AudioDeviceID id, bool input);
 
+static const AudioObjectPropertyAddress alive_property = {
+    kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+};
+
+static bool device_alive(AudioDeviceID id)
+{
+    UInt32 alive = 0, size = sizeof(alive);
+    return AudioObjectGetPropertyData(id, &alive_property, 0, NULL, &size, &alive) == 0 && alive;
+}
+
+static OSStatus alive_changed(AudioObjectID id, UInt32 count,
+                              const AudioObjectPropertyAddress *addresses, void *data)
+{
+    (void)count;
+    (void)addresses;
+    Host *host = data;
+    if (!host->stopping && !device_alive(id))
+        schedule_restart(host->device, host, host->device->mode == Capture);
+    return 0;
+}
+
+static int32_t select_device(Host *host)
+{
+    Device *d = host->device;
+    host->uid = CFStringCreateWithCString(NULL, d->target, kCFStringEncodingUTF8);
+    if (!host->uid) return BadArg;
+    AudioObjectPropertyAddress translate = {
+        kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = sizeof(host->selected);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &translate, sizeof(host->uid),
+                                   &host->uid, &size, &host->selected) != 0 ||
+        host->selected == kAudioObjectUnknown ||
+        !query_device_channels(host->selected, d->mode == Capture)) return NotFound;
+    if (AudioObjectAddPropertyListener(host->selected, &alive_property, alive_changed, host) != 0)
+        return Backend;
+    host->alive_listener = true;
+    return device_alive(host->selected) ? 0 : NotFound;
+}
+
+static bool queue_matches(Host *host, AudioQueueRef queue)
+{
+    CFStringRef uid = NULL;
+    UInt32 size = sizeof(uid);
+    if (AudioQueueGetProperty(queue, kAudioQueueProperty_CurrentDevice, &uid, &size) != 0 ||
+        !uid) return false;
+    bool matches = CFEqual(host->uid, uid);
+    CFRelease(uid);
+    return matches;
+}
+
+static bool query_device(AudioDeviceID id, bool input, double *out_rate,
+                         uint32_t *out_buf_frames, uint32_t *out_transport)
+{
+    if (id == kAudioObjectUnknown) return false;
+    UInt32 size;
     AudioObjectPropertyScope scope =
         input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
 
@@ -118,7 +165,6 @@ static bool query_default_device(bool input, AudioDeviceID *out_id, double *out_
     if (AudioObjectGetPropertyData(id, &trans_addr, 0, NULL, &size, &transport) != 0)
         transport = 0;
 
-    if (out_id) *out_id = id;
     if (out_rate) *out_rate = (double)rate;
     if (out_buf_frames) *out_buf_frames = (uint32_t)buf_frames;
     if (out_transport) *out_transport = (uint32_t)transport;
@@ -196,7 +242,7 @@ static OSStatus input_conv_proc(AudioConverterRef converter, UInt32 *io_packets,
 static void handle_output_buffer(Stream *s, AudioQueueRef queue, AudioQueueBufferRef buffer)
 {
     Host *host = s->host;
-    if (atomic_load_explicit(&s->stopping, memory_order_acquire) ||
+    if (s->device->lost || atomic_load_explicit(&s->stopping, memory_order_acquire) ||
         atomic_load_explicit(&host->stopping, memory_order_acquire)) {
         return;
     }
@@ -234,7 +280,7 @@ static void handle_output_buffer(Stream *s, AudioQueueRef queue, AudioQueueBuffe
 static void handle_input_buffer(Stream *s, AudioQueueRef queue, AudioQueueBufferRef buffer)
 {
     Host *host = s->host;
-    if (atomic_load_explicit(&s->stopping, memory_order_acquire) ||
+    if (s->device->lost || atomic_load_explicit(&s->stopping, memory_order_acquire) ||
         atomic_load_explicit(&host->stopping, memory_order_acquire)) {
         return;
     }
@@ -279,17 +325,20 @@ static void handle_input_buffer(Stream *s, AudioQueueRef queue, AudioQueueBuffer
 
 static void queue_running_listener(void *data, AudioQueueRef queue, AudioQueuePropertyID prop)
 {
-    if (prop != kAudioQueueProperty_IsRunning) return;
     Stream *s = data;
     Host *host = s->host;
-    if (atomic_load_explicit(&s->stopping, memory_order_acquire) ||
+    if (s->device->lost || atomic_load_explicit(&s->stopping, memory_order_acquire) ||
         atomic_load_explicit(&host->stopping, memory_order_acquire)) {
+        return;
+    }
+    if (prop == kAudioQueueProperty_CurrentDevice) {
+        if (!queue_matches(host, queue)) schedule_restart(s->device, host, s->input);
         return;
     }
     UInt32 running = 1;
     UInt32 size = sizeof(running);
-    if (AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &running, &size) == 0 &&
-        running == 0) {
+    OSStatus rc = AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &running, &size);
+    if ((rc == 0 && running == 0) || (rc != 0 && host->uid)) {
         schedule_restart(s->device, host, s->input);
     }
 }
@@ -300,6 +349,11 @@ static void close_stream(Host *host, Stream *s)
     AudioQueueRef q = s->queue;
     s->queue = NULL;
     if (q) {
+        if (s->device_listener) {
+            AudioQueueRemovePropertyListener(q, kAudioQueueProperty_CurrentDevice,
+                                             queue_running_listener, s);
+            s->device_listener = false;
+        }
         if (s->running_listener) {
             AudioQueueRemovePropertyListener(q, kAudioQueueProperty_IsRunning,
                                              queue_running_listener, s);
@@ -325,7 +379,8 @@ static bool open_and_start_stream(Device *d, Host *host, Stream *s, bool input)
     double hw_rate = (double)Rate;
     uint32_t dev_buf = 512u;
     uint32_t transport = 0u;
-    if (!query_default_device(input, NULL, &hw_rate, &dev_buf, &transport))
+    AudioDeviceID id = host->uid ? host->selected : query_default_device_id(input);
+    if (!query_device(id, input, &hw_rate, &dev_buf, &transport))
         return false;
 
     s->device = d;
@@ -384,9 +439,22 @@ static bool open_and_start_stream(Device *d, Host *host, Stream *s, bool input)
         return false;
     }
 
+    if (host->uid) {
+        if (AudioQueueSetProperty(s->queue, kAudioQueueProperty_CurrentDevice,
+                                  &host->uid, sizeof(host->uid)) != 0 ||
+            AudioQueueAddPropertyListener(s->queue, kAudioQueueProperty_CurrentDevice,
+                                          queue_running_listener, s) != 0) {
+            close_stream(host, s);
+            return false;
+        }
+        s->device_listener = true;
+    }
     if (AudioQueueAddPropertyListener(s->queue, kAudioQueueProperty_IsRunning,
                                       queue_running_listener, s) == 0) {
         s->running_listener = true;
+    } else if (host->uid) {
+        close_stream(host, s);
+        return false;
     }
 
     for (unsigned i = 0; i < QueueBuffers; ++i) {
@@ -408,7 +476,8 @@ static bool open_and_start_stream(Device *d, Host *host, Stream *s, bool input)
     if (!input) {
         (void)AudioQueuePrime(s->queue, 0, NULL);
     }
-    if (AudioQueueStart(s->queue, NULL) != 0) {
+    if ((host->uid && (d->lost || !device_alive(id) || !queue_matches(host, s->queue))) ||
+        AudioQueueStart(s->queue, NULL) != 0) {
         close_stream(host, s);
         return false;
     }
@@ -423,6 +492,10 @@ static void restart_stream(Device *d, Host *host, bool input)
     if (!atomic_load_explicit(&host->stopping, memory_order_acquire)) {
         Stream *s = input ? &host->input : &host->output;
         close_stream(host, s);
+        if (d->target[0]) {
+            pthread_mutex_unlock(&host->lock);
+            return;
+        }
         const struct timespec retry_delay = { .tv_nsec = 50000000LL };
         for (unsigned attempt = 0; attempt < RouteRetryCount; ++attempt) {
             if (atomic_load_explicit(&host->stopping, memory_order_acquire)) break;
@@ -436,6 +509,7 @@ static void restart_stream(Device *d, Host *host, bool input)
 static void schedule_restart(Device *d, Host *host, bool input)
 {
     if (atomic_load_explicit(&host->stopping, memory_order_acquire)) return;
+    if (d->target[0] && atomic_exchange(&d->lost, true)) return;
     _Atomic bool *flag = input ? &host->restart_input : &host->restart_output;
     if (atomic_exchange_explicit(flag, true, memory_order_acq_rel)) return;
     dispatch_async(host->route_queue, ^{
@@ -467,6 +541,10 @@ static void host_stop(Device *d)
     if (!host) return;
     atomic_store_explicit(&host->stopping, true, memory_order_release);
 
+    if (host->alive_listener) {
+        AudioObjectRemovePropertyListener(host->selected, &alive_property, alive_changed, host);
+        host->alive_listener = false;
+    }
     if (host->output_route_listener) {
         AudioObjectPropertyAddress addr = {
             kAudioHardwarePropertyDefaultOutputDevice,
@@ -498,6 +576,8 @@ static void host_stop(Device *d)
     if (host->lock_ready) pthread_mutex_unlock(&host->lock);
 
     if (host->route_queue) {
+        /* Drain work submitted by callbacks that were in flight at stop. */
+        dispatch_sync(host->route_queue, ^{});
         dispatch_release(host->route_queue);
         host->route_queue = NULL;
     }
@@ -509,14 +589,15 @@ static void host_stop(Device *d)
         pthread_mutex_destroy(&host->lock);
         host->lock_ready = false;
     }
+    if (host->uid) CFRelease(host->uid);
     free(host);
     d->host = NULL;
 }
 
-static bool host_start(Device *d)
+static int32_t host_start(Device *d)
 {
     Host *host = calloc(1, sizeof(*host));
-    if (!host) return false;
+    if (!host) return Backend;
     host->device = d;
     atomic_init(&host->stopping, false);
     atomic_init(&host->restart_output, false);
@@ -527,7 +608,7 @@ static bool host_start(Device *d)
 
     if (pthread_mutex_init(&host->lock, NULL) != 0) {
         host_stop(d);
-        return false;
+        return Backend;
     }
     host->lock_ready = true;
 
@@ -537,18 +618,24 @@ static bool host_start(Device *d)
         dispatch_queue_create("ai.hirsel.miniaudio.route", DISPATCH_QUEUE_SERIAL);
     if (!host->callback_queue || !host->route_queue) {
         host_stop(d);
-        return false;
+        return Backend;
     }
     dispatch_set_target_queue(
         host->callback_queue,
         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
 
-    bool ok = (d->mode == Capture || open_and_start_stream(d, host, &host->output, false)) &&
-              (d->mode == Playback || open_and_start_stream(d, host, &host->input, true));
-    if (!ok) {
+    pthread_mutex_lock(&host->lock);
+    int32_t rc = d->target[0] ? select_device(host) : 0;
+    if (!rc && d->mode != Capture && !open_and_start_stream(d, host, &host->output, false))
+        rc = Backend;
+    if (!rc && d->mode != Playback && !open_and_start_stream(d, host, &host->input, true))
+        rc = Backend;
+    pthread_mutex_unlock(&host->lock);
+    if (rc) {
         host_stop(d);
-        return false;
+        return rc;
     }
+    if (d->target[0]) return 0;
 
     if (d->mode != Capture) {
         AudioObjectPropertyAddress addr = {
@@ -572,7 +659,7 @@ static bool host_start(Device *d)
             host->input_route_listener = true;
         }
     }
-    return true;
+    return 0;
 }
 
 static uint32_t query_device_channels(AudioDeviceID id, bool input)
@@ -644,7 +731,7 @@ static uint16_t query_cfstring_prop(AudioDeviceID id, AudioObjectPropertySelecto
     char tmp[NameCap * 4 + 1];
     Boolean ok = CFStringGetCString(str, tmp, (CFIndex)sizeof(tmp), kCFStringEncodingUTF8);
     CFRelease(str);
-    if (!ok) return 0;
+    if (!ok || (sel == kAudioDevicePropertyDeviceUID && strlen(tmp) > NameCap)) return 0;
     return copy_utf8_bounded(dst, tmp);
 }
 
@@ -715,9 +802,8 @@ static void host_query_devices(HostDeviceQuery *q)
         memset(rec, 0, sizeof(*rec));
         rec->id_len = query_cfstring_prop(dev_id, kAudioDevicePropertyDeviceUID, rec->id);
         if (rec->id_len == 0) {
-            char fallback[32];
-            snprintf(fallback, sizeof(fallback), "coreaudio-%u", (unsigned)dev_id);
-            rec->id_len = copy_utf8_bounded(rec->id, fallback);
+            q->record_count--;
+            continue;
         }
         rec->name_len = query_cfstring_prop(dev_id, kAudioObjectPropertyName, rec->name);
         if (rec->name_len == 0) {

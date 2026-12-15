@@ -12,10 +12,20 @@ Call `backend_availability` to inspect the compiled host backend (`PipeWire` or
 `CoreAudio`), whether it is currently reachable with audio endpoints, and the
 deterministic `Null` fallback. Call `enumerate_devices` (or `list_playback_devices`
 / `list_capture_devices`) for bounded endpoint metadata up to `MAX_DEVICES` (64).
-Pass an audio grant to `open_device` to allocate its rings. `start_device` opens
-the default endpoints through the host's PipeWire session on x86-64 Linux or through
-CoreAudio and AudioToolbox on Apple Silicon. It reports `BackendError` on a failed
-startup. Pass `use_null_backend = true` to use the timed null device.
+Pass an audio grant to `open_device` for the system default, or pass
+`SystemDefault` or `Id(info.id)` to `open_device_on` after the mode. Both calls
+allocate the rings. Only `start_device` contacts PipeWire or CoreAudio. Use an
+ID from the matching direction. Playback and capture accept a single ID.
+Duplex and the timed null backend require `SystemDefault`. Empty IDs, embedded
+NUL bytes and IDs longer than 128 UTF-8 bytes return `BadArg`.
+
+A missing ID or wrong direction at start returns `Unknown(-6)`. A backend that
+cannot connect or establish the requested route returns `BackendError`.
+A failed start leaves the device `Stopped`. A named stream never falls back
+to the default. If its endpoint or link disappears, `device_state(dev)`
+changes from `Running` to `Lost` and PCM transfers and repeated starts return
+`InvalidState`. Call `stop_device` to clear the loss and discard buffered PCM,
+then start again to resolve the same ID. Close and reopen to change targets.
 
 Each callback only reads or writes archive-owned PCM rings and atomic counters. The
 null backend starts a pthread. PipeWire owns the stream callbacks on its thread
@@ -50,6 +60,14 @@ HIRSEL_JOBS=2 hirsel test . --locked --rerun --backend cranelift,llvm \
   --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 hirsel pack . --frozen -o miniaudio.hpkg
 ```
+
+The unplug law runs its device checks only on a private PipeWire graph with
+exactly two sinks and two sources. Use non-lingering virtual adapters named
+`hma-default-sink` and `hma-default-source` as defaults, plus `hma-test-sink`
+and `hma-test-source`. Run one backend at a time with a fresh graph. The graph
+owner must observe both links to the test nodes, disconnect their owners while
+the streams are active, and reject any link to either default. A headless
+pass alone provides no evidence of unplug handling.
 
 ## HRTF data
 

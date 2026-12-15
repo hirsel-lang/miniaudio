@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/miniaudio",
-    version: "1.1.0",
-    min_hirsel: "0.5.1",
+    version: "1.2.0",
+    min_hirsel: "0.6.0",
     description: Some(
         "Replayable spatial audio DSP and KEMAR HRTF, with native 48 kHz playback and capture.",
     ),
@@ -17,7 +17,7 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [("tests.hirsel", "tests")],
         root_limit: Some(134217728),
-        grants: [Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio")],
+        grants: [Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio")],
         runs: [],
     )),
     foreign: Some([
@@ -30,13 +30,13 @@ pkg_v1.Package(
                     ArchiveFile(
                         target: "x86_64-unknown-linux-gnu",
                         file: "native/x86_64-unknown-linux-gnu/libhirsel_miniaudio.a",
-                        sha256: "d19134bf70b7946d2d7b9bafd28f27e16eca27e863d5388a511b159e2d39431e",
+                        sha256: "abfd8c14fa995ee83423f52be7547fed1a811ef325aa389195c4e8183b74c631",
                         system: Some(["pipewire-0.3"]),
                     ),
                     ArchiveFile(
                         target: "aarch64-apple-darwin",
                         file: "native/aarch64-apple-darwin/libhirsel_miniaudio.a",
-                        sha256: "19051cd4ae091f74c0641c041101b8619c056d62b8475204e7384dfd05aadc98",
+                        sha256: "167fdf7d2a77a376546efbcf370cbc3d58a34a0346496c15a6a671ac238a95b3",
                         system: Some(["CoreAudio", "AudioToolbox", "CoreFoundation"]),
                     ),
                 ],

@@ -53,11 +53,13 @@ elif [ "$os" = Darwin ]; then
     cat > "$stage/hma_exports.txt" <<'EOF'
 _hma_backend_availability
 _hma_device_create
+_hma_device_create_on
 _hma_device_destroy
 _hma_device_pull_capture
 _hma_device_pull_null_consumed
 _hma_device_push_playback
 _hma_device_start
+_hma_device_state
 _hma_device_stats
 _hma_device_stop
 _hma_enumerate_devices

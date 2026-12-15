@@ -10,7 +10,7 @@
 HIRSEL_ABI_TEXT
 
 enum { Playback, Capture, Duplex };
-enum { BadArg = -1, Allocation = -2, Backend = -3, State = -4 };
+enum { BadArg = -1, Allocation = -2, Backend = -3, State = -4, NotFound = -6 };
 enum { Rate = 48000, Period = 256 };
 enum {
     BackendNull = 0,
@@ -146,6 +146,8 @@ typedef struct {
     uint32_t channels, stride, mode;
     _Atomic uint64_t overruns_out, underruns_out, overruns_in, underruns_in, frames, stats_seq;
     bool use_null, running;
+    char target[NameCap + 1];
+    _Atomic bool lost;
     _Atomic bool null_running;
     pthread_t null_thread;
     void *host;
@@ -256,6 +258,7 @@ void *hma_device_create(uint32_t mode, uint32_t channels, uint32_t ring_frames,
         code = Allocation;
         d = calloc(1, sizeof(*d));
         if (d) {
+            atomic_init(&d->lost, false);
             atomic_init(&d->frames, 0);
             atomic_init(&d->stats_seq, 0);
             atomic_init(&d->underruns_out, 0);
@@ -281,6 +284,25 @@ void *hma_device_create(uint32_t mode, uint32_t channels, uint32_t ring_frames,
     return d;
 }
 
+void *hma_device_create_on(uint32_t mode, uint32_t channels, uint32_t ring_frames,
+                           const uint8_t *id, uint64_t size, uint8_t *err, uint64_t len)
+{
+    if (mode >= Duplex || !id || !size || size > NameCap || memchr(id, 0, size)) {
+        int32_t code = BadArg;
+        if (len >= sizeof(code)) memcpy(err, &code, sizeof(code));
+        return NULL;
+    }
+    Device *d = hma_device_create(mode, channels, ring_frames, 0, err, len);
+    if (d) memcpy(d->target, id, size);
+    return d;
+}
+
+int32_t hma_device_state(void *ptr)
+{
+    Device *d = ptr;
+    return !d->running ? 0 : d->lost ? 2 : 1;
+}
+
 int32_t hma_device_stop(void *ptr)
 {
     Device *d = ptr;
@@ -292,6 +314,13 @@ int32_t hma_device_stop(void *ptr)
             host_stop(d);
         }
         d->running = false;
+        if (d->lost) {
+            d->playback.read_slot = d->playback.write_slot;
+            d->capture.read_slot = d->capture.write_slot;
+            if (d->playback.data) d->playback.available = 0;
+            if (d->capture.data) d->capture.available = 0;
+            d->lost = false;
+        }
     }
     return 0;
 }
@@ -305,15 +334,19 @@ void hma_device_destroy(void *ptr)
 int32_t hma_device_start(void *ptr)
 {
     Device *d = ptr;
-    if (d->running) return 0;
+    if (d->running) return d->lost ? State : 0;
     if (d->use_null) {
         atomic_store_explicit(&d->null_running, true, memory_order_release);
         if (pthread_create(&d->null_thread, NULL, null_worker, d) != 0) {
             atomic_store_explicit(&d->null_running, false, memory_order_release);
             return Backend;
         }
-    } else if (!host_start(d)) {
-        return Backend;
+    } else {
+        int32_t rc = host_start(d);
+        if (rc != 0) {
+            d->lost = false;
+            return rc;
+        }
     }
     d->running = true;
     return 0;
@@ -322,7 +355,7 @@ int32_t hma_device_start(void *ptr)
 int32_t hma_device_push_playback(void *ptr, const uint8_t *pcm, uint64_t len)
 {
     Device *d = ptr;
-    if (d->mode == Capture) return State;
+    if (d->mode == Capture || d->lost) return State;
     if (len % d->stride || len / d->stride > INT32_MAX) return BadArg;
     uint32_t n = len / d->stride;
     uint32_t got = transfer(&d->playback, (void *)pcm, d->stride, n, true);
@@ -333,7 +366,7 @@ int32_t hma_device_push_playback(void *ptr, const uint8_t *pcm, uint64_t len)
 int32_t hma_device_pull_capture(void *ptr, uint8_t *pcm, uint64_t len)
 {
     Device *d = ptr;
-    if (d->mode == Playback) return State;
+    if (d->mode == Playback || d->lost) return State;
     if (len % d->stride || len / d->stride > INT32_MAX) return BadArg;
     uint32_t n = len / d->stride;
     uint32_t got = transfer(&d->capture, pcm, d->stride, n, false);

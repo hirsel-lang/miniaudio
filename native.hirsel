@@ -9,6 +9,17 @@ pub fn device_create(
     mut err: Bytes,
 ) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
 
+pub fn device_create_on(
+    f: Foreign[miniaudio.Audio],
+    mode: u32,
+    channels: u32,
+    ring_frames: u32,
+    id: Bytes,
+    mut err: Bytes,
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
+
+pub fn device_state(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
+
 pub fn device_destroy(
     f: Foreign[miniaudio.Audio],
     take dev: foreign.Ptr[miniaudio.DeviceHandle],

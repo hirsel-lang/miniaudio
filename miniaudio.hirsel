@@ -17,6 +17,11 @@ pub const MAX_DEVICE_NAME_BYTES: u64 = 128
 
 pub type DeviceMode = Playback | Capture | Duplex
 
+/// Id takes the exact DeviceInfo.id for a playback or capture endpoint.
+pub type DeviceTarget = SystemDefault | Id(String)
+
+pub type DeviceState: key = Stopped | Running | Lost
+
 /// Native audio backend identifier.
 pub type Backend: key = Null | PipeWire | CoreAudio
 
@@ -134,6 +139,19 @@ pub fn open_device(
     ring_frames: u64,
     use_null_backend: bool,
 ) -> Result[Device, Error] waits {
+    open_device_on(f, mode, SystemDefault, channels, ring_frames, use_null_backend)
+}
+
+/// Allocates rings and copies the ID. Only start_device contacts the host.
+/// A missing endpoint at start returns Unknown(-6). Null and Duplex require SystemDefault.
+pub fn open_device_on(
+    f: Foreign[Audio],
+    mode: DeviceMode,
+    target: DeviceTarget,
+    channels: u64,
+    ring_frames: u64,
+    use_null_backend: bool,
+) -> Result[Device, Error] waits {
     if (channels != 1 && channels != 2) || ring_frames < 64 || ring_frames > 0x7fffffff {
         return Error(BadArg)
     }
@@ -143,14 +161,30 @@ pub fn open_device(
     } else {
         0
     }
-    match native.device_create(
-        f,
-        mode_code(mode),
-        int.narrow(channels),
-        int.narrow(ring_frames),
-        null_flag,
-        mut err,
-    ) {
+    let handle = match target {
+        SystemDefault => native.device_create(
+            f,
+            mode_code(mode),
+            int.narrow(channels),
+            int.narrow(ring_frames),
+            null_flag,
+            mut err,
+        ),
+        Id(id) => {
+            if use_null_backend || mode_code(mode) == 2 {
+                return Error(BadArg)
+            }
+            native.device_create_on(
+                f,
+                mode_code(mode),
+                int.narrow(channels),
+                int.narrow(ring_frames),
+                string.as_bytes(id),
+                mut err,
+            )
+        },
+    }
+    match take handle {
         None => Error(read_err_code(err)),
         Some(p) => match Device(f: f, p: p, channels: channels) {
             Ok(take dev) => Ok(take dev),
@@ -169,6 +203,15 @@ pub fn close_device(take dev: Device) waits {
 
 pub fn start_device(mut dev: Device) -> Result[(), Error] waits {
     status(native.device_start(dev.f, dev.p))
+}
+
+/// Named endpoint loss is latched until stop_device. Start again to resolve the same ID.
+pub fn device_state(dev: Device) -> DeviceState {
+    match native.device_state(dev.f, dev.p) {
+        0 => Stopped,
+        1 => Running,
+        _ => Lost,
+    }
 }
 
 pub fn stop_device(mut dev: Device) -> Result[(), Error] waits {
