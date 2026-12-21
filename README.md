@@ -41,7 +41,7 @@ The DSP alone needs no system audio library.
 Rebuild the Linux archive with the pinned Hirsel LLVM and PipeWire development headers.
 
 ```sh
-LLVM_SYS_231_PREFIX=/path/to/llvm ./build.sh
+LLVM_PREFIX=/path/to/llvm ./build.sh
 ```
 
 Rebuild the Darwin archive with Hirsel's Darwin foreign kit and a local macOS SDK.

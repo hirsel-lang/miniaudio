@@ -21,7 +21,7 @@ elif [ "$os" = Darwin ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/hma-build.XXXXXX")
     target=aarch64-apple-darwin
 else
-    llvm=${LLVM_SYS_231_PREFIX:?set LLVM_SYS_231_PREFIX to the pinned LLVM tree}
+    llvm=${LLVM_PREFIX:?set LLVM_PREFIX to the pinned LLVM tree}
     stage=$(mktemp -d "${TMPDIR:-/tmp}/hma-build.XXXXXX")
     target=x86_64-unknown-linux-gnu
 fi
