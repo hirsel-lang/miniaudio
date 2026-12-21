@@ -50,7 +50,7 @@ Rebuild the Darwin archive with Hirsel's Darwin foreign kit and a local macOS SD
 DARWIN_SDKROOT=/path/to/MacOSX.sdk ./build.sh --darwin /path/to/darwin-foreign /path/to/scratch
 ```
 
-Update the rebuilt archive's SHA-256 in `hirsel.hcfg`, then run the package gates.
+Update the rebuilt archive's SHA-256 in `hirsel.hdata`, then run the package gates.
 
 ```sh
 hirsel fmt --check .
