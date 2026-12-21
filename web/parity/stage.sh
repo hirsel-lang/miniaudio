@@ -9,9 +9,9 @@ mkdir -p "$ws/tape_wasm" "$ws/tape_native"
 cp "$repo"/*.hirsel "$ws/"
 cp -R "$repo/native" "$ws/native"
 cp "$repo/web/parity/tape.hirsel" "$ws/tape_wasm/"
-cp "$repo/web/parity/wasm.hcfg" "$ws/tape_wasm/hirsel.hdata"
+cp "$repo/web/parity/wasm.hdata" "$ws/tape_wasm/hirsel.hdata"
 cp "$repo/web/parity/tape.hirsel" "$repo/web/parity/main.hirsel" "$ws/tape_native/"
-cp "$repo/web/parity/native.hcfg" "$ws/tape_native/hirsel.hdata"
+cp "$repo/web/parity/native.hdata" "$ws/tape_native/hirsel.hdata"
 python3 - "$repo/hirsel.hdata" "$ws/hirsel.hdata" <<'PY'
 import sys
 s = open(sys.argv[1]).read().rstrip()
