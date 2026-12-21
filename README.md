@@ -56,7 +56,7 @@ Update the rebuilt archive's SHA-256 in `hirsel.hdata`, then run the package gat
 hirsel fmt --check .
 hirsel check . --frozen
 hirsel audit . --frozen
-HIRSEL_JOBS=2 hirsel test . --locked --rerun --backend cranelift,llvm \
+HIRSEL_MAX_JOBS=2 hirsel test . --all --locked --rerun \
   --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 hirsel pack . --frozen -o miniaudio.hpkg
 ```
