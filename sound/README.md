@@ -12,7 +12,7 @@ pub type Format { rate: u64, channels: u64 }
 pub type Frames { epoch: u64, first: u64, count: u64 }
 pub type Ready: cross { slot: u64, span: Frames, format: Format, offset: u64, pcm: Bytes }
 pub type Publication { epoch: u64, first: u64, generation: u64 }
-pub type Action = Start | Stop | Gain(target: f32, frames: u64) | Pan(target: f32, frames: u64)
+pub type Action = Start | Stop | Mute(bool) | Gain(target: f32, frames: u64) | Pan(target: f32, frames: u64)
 pub type Event { epoch: u64, frame: u64, slot: u64, action: Action }
 ```
 
@@ -183,3 +183,58 @@ send the unused owner to a worker running `sound.retire`. Joins and task
 creation belong outside render. Publication replaces the whole plan,
 including history. The caller schedules gain ramps for audible transitions.
 The [worker law](../synthmark/tests.hirsel) exercises ownership and retirement.
+
+## Device-clocked producer
+
+Prepare a plan and call `producer(take plan, clock, policy(capacity))` off the
+render thread. The plan and dated events always use 48 kHz frames. The
+device clock counts **output** frames including silence, starting at zero
+for a fresh epoch. Give its route identifier, sample rate, period in frames,
+cumulative callback frames, cumulative missing frames (`underruns`) and
+monotonic observation time in nanoseconds. Size the playback ring for at
+least the configured minimum number of periods. The producer allocates its
+own scratch, event storage and trace ring during preparation.
+
+1. Call `observe` with each new snapshot before admitting controls. Frame
+   counters and time must advance monotonically within the epoch. Changing
+   the period changes the target immediately. A route or rate change needs
+   a fresh device, new epoch and higher plan generation. `restart` returns
+   the selected producer, the unused producer for retirement and a flag.
+2. Use `enqueue` for dated events. Allow two extra event slots per voice in
+   `prepare` for note-off (`Stop`) and `Mute(true)`. Stop cuts source input.
+   Mute silences a track while its transport and ramps keep advancing.
+   Equal-frame gain or pan updates on a slot coalesce. A full normal queue
+   rejects ordinary writes. Under pressure an earlier stop or mute wins
+   over later restarts or unmutes. Late commands move to the next writable
+   frame. Inspect `queue` for rejection and late counts.
+3. Call `produce` with valid ready windows and 1,920 writable bytes until
+   it returns `None`, subject to a bounded service budget. Submit exactly
+   the first `block.output_frames * 8` bytes before continuing. A partial
+   submission invalidates the run. A discard block advances the timeline
+   across time already lost to silence and must never be submitted.
+   The 240-frame maximum is 5 ms at 48 kHz. For 8–192 kHz device clocks
+   other than 48 kHz a causal linear interpolator carries rational phase
+   and history across calls. It provides no anti-alias filtering.
+4. Call `record` after each block with measured render and submit durations.
+   The default policy starts at four periods, grows one per observation
+   containing loss up to eight, and sheds one after 256 stable periods down
+   to two. The ring capacity always caps the target. Existing queued audio
+   drains normally when the target shrinks.
+
+`trace` indexes up to 256 default rows, oldest first. Each row reports the
+pre-render queue depth and its duration, device observation, missing frames,
+glitch run, stage times and whether work exceeded the block duration.
+`estimated_ns` projects the first queued frame of this block from the
+snapshot. `onset` is the first Start in the block. Its projected device
+frame accounts for interpolation. `onset_observed_ns` is the first retained
+observation past it. These are scheduling signals. Silence in the source,
+effects and hardware buffering can change the audible onset.
+
+Traces contain no PCM. To simulate a schedule, start with the same plan,
+policy and initial clock. Reapply observations and events in order, including
+observations without a refill. Call `replay` for each row with matching ready
+windows, an external reference block and scratch. Schedule differences
+return an error. A sample difference returns the first device frame,
+zero-based channel and both IEEE bit patterns. Use synthetic fixtures only.
+
+See [sound_output](../sound_output/README.md) for native task ownership.

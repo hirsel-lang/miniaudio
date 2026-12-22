@@ -1,0 +1,531 @@
+pub const QUANTUM: u64 = 240
+
+pub type DeviceClock {
+    epoch: u64,
+    route: u64,
+    rate: u64,
+    period: u64,
+    frames: u64,
+    underruns: u64,
+    observed_ns: u64,
+}
+
+pub type Policy {
+    capacity: u64,
+    minimum_periods: u64,
+    initial_periods: u64,
+    maximum_periods: u64,
+    stable_periods: u64,
+    trace_entries: u64,
+}
+
+pub fn policy(capacity: u64) -> Policy noalloc {
+    Policy(
+        capacity: capacity,
+        minimum_periods: 2,
+        initial_periods: 4,
+        maximum_periods: 8,
+        stable_periods: 256,
+        trace_entries: 256,
+    )
+}
+
+pub type QueueState {
+    depth: u64,
+    target: u64,
+    age_ns: u64,
+    discarded: u64,
+    glitches: u64,
+    glitch_run_frames: u64,
+    rejected: u64,
+    next_frame: u64,
+    written: u64,
+    late: u64,
+}
+
+pub type Block {
+    first: u64,
+    count: u64,
+    output_frames: u64,
+    discard: bool,
+    queue: QueueState,
+    onset: Option[u64],
+    onset_device_frame: Option[u64],
+    device_frame: u64,
+}
+
+pub type Trace {
+    device: DeviceClock,
+    block: Block,
+    render_ns: u64,
+    submit_ns: u64,
+    over_budget: bool,
+    estimated_ns: u64,
+    onset_observed_ns: Option[u64],
+}
+
+pub opaque type Producer: send {
+    plan: Plan,
+    clock: DeviceClock,
+    policy: Policy,
+    events: List[Event],
+    normal_limit: u64,
+    periods: u64,
+    stable: u64,
+    written: u64,
+    skipped: u64,
+    glitches: u64,
+    glitch_run_frames: u64,
+    rejected: u64,
+    late: u64,
+    phase: u64,
+    previous: (f32, f32),
+    current: (f32, f32),
+    scratch: Bytes,
+    traces: List[Trace],
+    next_trace: u64,
+}
+
+fn period_ok(p: Policy, period: u64) -> bool noalloc {
+    period > 0 && period <= p.capacity / p.minimum_periods
+}
+
+pub fn producer(take plan: Plan, device: DeviceClock, settings: Policy) -> Result[Producer, Error] {
+    let reserved = 2 * list.len(plan.inputs)
+    if device.epoch != plan.publication.epoch
+        || device.frames != 0
+        || device.underruns != 0
+        || device.rate < 8000
+        || device.rate > 192000
+        || plan.cursor != plan.publication.first
+        || settings.capacity > 1048576
+        || settings.minimum_periods < 1
+        || settings.minimum_periods > settings.initial_periods
+        || settings.initial_periods > settings.maximum_periods
+        || settings.maximum_periods > 1024
+        || settings.stable_periods == 0
+        || settings.stable_periods > 1048576
+        || !period_ok(settings, device.period)
+        || settings.trace_entries > 65536
+        || plan.max_events < reserved
+        || plan.max_events > 65536 {
+        return Error(BadArg)
+    }
+    let mut scratch: Bytes = list.new()
+    list.fill(mut scratch, 8 * ((QUANTUM * SAMPLE_RATE + device.rate - 1) / device.rate), 0)
+    let cap = plan.max_events
+    Ok(Producer(
+        plan: take plan,
+        clock: device,
+        policy: settings,
+        events: list.with_capacity(cap),
+        normal_limit: cap - reserved,
+        periods: settings.initial_periods,
+        stable: 0,
+        written: 0,
+        skipped: 0,
+        glitches: 0,
+        glitch_run_frames: 0,
+        rejected: 0,
+        late: 0,
+        phase: 0,
+        previous: (0.0, 0.0),
+        current: (0.0, 0.0),
+        scratch: take scratch,
+        traces: list.with_capacity(settings.trace_entries),
+        next_trace: 0,
+    ))
+}
+
+pub fn queue(p: Producer) -> QueueState noalloc {
+    let depth = p.written - (p.clock.frames - p.clock.underruns)
+    QueueState(
+        depth: depth,
+        target: order.min(p.policy.capacity, p.periods * p.clock.period),
+        age_ns: depth * 1000000000 / p.clock.rate,
+        discarded: p.skipped,
+        glitches: p.glitches,
+        glitch_run_frames: p.glitch_run_frames,
+        rejected: p.rejected,
+        next_frame: p.plan.cursor,
+        written: p.written,
+        late: p.late,
+    )
+}
+
+pub fn device_clock(p: Producer) -> DeviceClock noalloc {
+    p.clock
+}
+
+/// A changed route or sample rate requires a fresh epoch and a fresh plan.
+pub fn observe(mut p: Producer, tick: DeviceClock) -> Result[(), Error] noalloc {
+    let old = p.clock
+    if tick.epoch != old.epoch
+        || tick.route != old.route
+        || tick.rate != old.rate
+        || tick.observed_ns < old.observed_ns
+        || tick.frames < old.frames
+        || tick.underruns < old.underruns
+        || !period_ok(p.policy, tick.period) {
+        return Error(BadArg)
+    }
+    let elapsed = tick.frames - old.frames
+    let missed = tick.underruns - old.underruns
+    if missed > elapsed || tick.frames - tick.underruns > p.written {
+        return Error(BadArg)
+    }
+    if elapsed > 0 {
+        p.glitch_run_frames = if missed == elapsed {
+            p.glitch_run_frames + missed
+        } else {
+            missed
+        }
+    }
+    if missed > 0 {
+        p.glitches += 1
+        p.periods = order.min(p.policy.maximum_periods, p.periods + 1)
+        p.stable = 0
+    } else if old.period != tick.period {
+        p.stable = 0
+    } else {
+        p.stable = int.saturating_add(p.stable, elapsed)
+        if p.stable >= p.policy.stable_periods * tick.period {
+            p.periods = order.max(p.policy.minimum_periods, p.periods - 1)
+            p.stable = 0
+        }
+    }
+    if elapsed > 0 {
+        let n = list.len(p.traces)
+        for k in 0u64 .. n {
+            let at = (p.next_trace + n - 1 - k) % n
+            let b = p.traces[at].block
+            if b.device_frame + b.output_frames < old.frames {
+                break
+            }
+            if let Some(frame) = b.onset_device_frame {
+                if frame >= old.frames && frame < tick.frames {
+                    p.traces[at].onset_observed_ns = Some(tick.observed_ns)
+                }
+            }
+        }
+    }
+    p.clock = tick
+    Ok(())
+}
+
+pub fn urgent(action: Action) -> bool noalloc {
+    match action {
+        Stop => true,
+        Mute(enabled) => enabled,
+        _ => false
+    }
+}
+
+fn control(action: Action) -> u64 noalloc {
+    match action {
+        Start => 0,
+        Gain(target: _, frames: _) => 1,
+        Pan(target: _, frames: _) => 2,
+        Stop => 3,
+        Mute(on) => if on {
+            4
+        } else {
+            5
+        },
+    }
+}
+
+pub fn enqueue(mut p: Producer, event: Event) -> Result[(), Error] noalloc {
+    if event.epoch != p.clock.epoch
+        || event.slot >= list.len(p.plan.inputs)
+        || !valid_action(event.action)
+        || event.frame == 18446744073709551615u64 {
+        p.rejected += 1
+        return Error(BadArg)
+    }
+    let mut e = event
+    // A freshly posted command cannot affect hardware silence already played.
+    let missed = p.clock.underruns - p.skipped
+    let partial = ((missed % p.clock.rate) * SAMPLE_RATE + p.phase) / p.clock.rate
+    let limit = 18446744073709551615u64
+    if missed / p.clock.rate > limit / SAMPLE_RATE {
+        return Error(OutOfRange)
+    }
+    let skip = int.saturating_add(missed / p.clock.rate * SAMPLE_RATE, partial)
+    e.frame = order.max(e.frame, int.saturating_add(p.plan.cursor, skip))
+    if e.frame == limit {
+        return Error(OutOfRange)
+    }
+    let kind = control(e.action)
+    let safety = urgent(e.action)
+    let n = list.len(p.events)
+    if kind == 1 || kind == 2 {
+        for j in 0u64 .. n {
+            let other = p.events[j]
+            if other.frame == e.frame && other.slot == e.slot && control(other.action) == kind {
+                p.events[j] = e
+                if event.frame < e.frame {
+                    p.late += 1
+                }
+                return Ok(())
+            }
+        }
+    }
+    if n >= p.normal_limit && !safety {
+        p.rejected += 1
+        return Error(OutOfRange)
+    }
+    if n >= p.normal_limit && safety {
+        // A single stable compaction keeps the earliest shutdown and drops
+        // competing restarts or unmutes, even under a full queue.
+        let mut keep = 0u64
+        for i in 0u64 .. n {
+            let old = p.events[i]
+            if old.slot == e.slot {
+                let action = control(old.action)
+                if action == kind {
+                    e.frame = order.min(e.frame, old.frame)
+                    continue
+                }
+                if old.frame >= e.frame
+                    && ((kind == 3 && action == 0) || (kind == 4 && action == 5)) {
+                    p.rejected += 1
+                    continue
+                }
+            }
+            if keep != i {
+                p.events[keep] = old
+            }
+            keep += 1
+        }
+        for _ in keep .. n {
+            let _ = list.pop(mut p.events)
+        }
+    }
+    let mut at = list.len(p.events)
+    if !list.push_within(mut p.events, e) {
+        return Error(OutOfRange)
+    }
+    while at > 0 && p.events[at - 1].frame > e.frame {
+        list.swap(mut p.events, at - 1, at)
+        at -= 1
+    }
+    if event.frame < e.frame {
+        p.late += 1
+    }
+    Ok(())
+}
+
+fn convert(mut p: Producer, mut dst: Bytes, frames: u64) noalloc {
+    let mut at = 0u64
+    for i in 0u64 .. frames {
+        p.phase += SAMPLE_RATE
+        while p.phase >= p.clock.rate {
+            p.phase -= p.clock.rate
+            p.previous = p.current
+            p.current = (read_pcm(p.scratch, at), read_pcm(p.scratch, at + 4))
+            at += 8
+        }
+        let (a, b) = p.previous
+        let (x, y) = p.current
+        let part: f32 = float.from_int(p.phase)
+        let rate: f32 = float.from_int(p.clock.rate)
+        let t = part / rate
+        write_pcm(mut dst, i * 8, a + (x - a) * t)
+        write_pcm(mut dst, i * 8 + 4, b + (y - b) * t)
+    }
+}
+
+/// Produce one device block or advance over already-silent hardware time.
+/// The caller submits the entire non-discarded prefix before the next observation.
+pub fn produce(
+    mut p: Producer,
+    ready: List[Ready],
+    mut dst: Bytes,
+) -> Result[Option[Block], Error] noalloc {
+    let state = queue(p)
+    let missed = p.clock.underruns - p.skipped
+    let discard = missed > 0
+    let due = if discard {
+        missed
+    } else {
+        int.saturating_sub(state.target, state.depth)
+    }
+    if due == 0 {
+        return Ok(None)
+    }
+    let frames = order.min(QUANTUM, due)
+    let at = match int.checked_add(p.written, p.skipped) {
+        Some(frame) => frame,
+        None => return Error(OutOfRange),
+    }
+    if frames > list.len(dst) / 8 || option.is_none(int.checked_add(at, frames)) {
+        return Error(OutOfRange)
+    }
+    let count = (p.phase + frames * SAMPLE_RATE) / p.clock.rate
+    let first = p.plan.cursor
+    if option.is_none(int.checked_add(first, count)) {
+        return Error(OutOfRange)
+    }
+    let span = Frames(epoch: p.clock.epoch, first: first, count: count)
+    let mut n = 0u64
+    let mut onset: Option[u64] = None
+    let mut hardware: Option[u64] = None
+    while n < list.len(p.events) && p.events[n].frame < first + count {
+        if control(p.events[n].action) == 0 && option.is_none(onset) {
+            onset = Some(p.events[n].frame)
+            if !discard {
+                let end = (p.events[n].frame - first + 1) * p.clock.rate
+                // Exactly on a source boundary, interpolation still outputs
+                // the previous sample. Direct 48 kHz playback has no history.
+                let offset = if p.clock.rate == SAMPLE_RATE {
+                    p.events[n].frame - first
+                } else {
+                    (end - p.phase) / SAMPLE_RATE
+                }
+                hardware = Some(at + offset)
+            }
+        }
+        n += 1
+    }
+    if p.clock.rate == SAMPLE_RATE {
+        let _ = render(mut p.plan, span, list.slice(p.events, 0, n), ready, mut dst, 0)?
+    } else {
+        let _ = render(mut p.plan, span, list.slice(p.events, 0, n), ready, mut p.scratch, 0)?
+        convert(mut p, mut dst, frames)
+    }
+    if n > 0 {
+        let left = list.len(p.events) - n
+        if left > 0 {
+            list.copy_within(mut p.events, n, 0, left)
+        }
+        for _ in 0u64 .. n {
+            let _ = list.pop(mut p.events)
+        }
+    }
+    if discard {
+        p.skipped += frames
+    } else {
+        p.written += frames
+    }
+    Ok(Some(Block(
+        first: first,
+        count: count,
+        output_frames: frames,
+        discard: discard,
+        queue: state,
+        onset: onset,
+        onset_device_frame: hardware,
+        device_frame: at,
+    )))
+}
+
+pub fn record(mut p: Producer, block: Block, render_ns: u64, submit_ns: u64) noalloc {
+    let cap = p.policy.trace_entries
+    if cap == 0 {
+        return
+    }
+    let entry = Trace(
+        device: p.clock,
+        block: block,
+        render_ns: render_ns,
+        submit_ns: submit_ns,
+        over_budget: int.saturating_add(render_ns, submit_ns)
+            > block.output_frames * 1000000000 / p.clock.rate,
+        onset_observed_ns: None,
+        estimated_ns: int.saturating_add(p.clock.observed_ns, block.queue.age_ns),
+    )
+    if list.len(p.traces) < cap {
+        assert(list.push_within(mut p.traces, entry))
+    } else {
+        p.traces[p.next_trace] = entry
+    }
+    p.next_trace = (p.next_trace + 1) % cap
+}
+
+pub fn trace_count(p: Producer) -> u64 noalloc {
+    list.len(p.traces)
+}
+
+pub fn trace(p: Producer, index: u64) -> Option[Trace] noalloc {
+    let n = list.len(p.traces)
+    if index >= n {
+        return None
+    }
+    let base = if n < p.policy.trace_entries {
+        0u64
+    } else {
+        p.next_trace
+    }
+    Some(p.traces[(base + index) % n])
+}
+
+pub fn capacity(p: Producer) -> u64 noalloc {
+    p.policy.capacity
+}
+
+pub fn accepts(p: Producer, windows: List[Ready]) -> bool noalloc {
+    let span = Frames(epoch: p.clock.epoch, first: p.plan.cursor, count: 0)
+    result.is_ok(validate(p.plan, span, list.slice(p.events, 0, 0), windows, 0, 0))
+}
+
+pub fn restart(take prior: Producer, take fresh: Producer) -> (Producer, Producer, bool) noalloc {
+    if fresh.clock.epoch > prior.clock.epoch
+        && fresh.written == 0
+        && fresh.clock.frames == 0
+        && fresh.plan.publication.generation > prior.plan.publication.generation {
+        (take fresh, take prior, true)
+    } else {
+        (take prior, take fresh, false)
+    }
+}
+
+pub type Difference {
+    frame: u64,
+    channel: u64,
+    expected_bits: u32,
+    actual_bits: u32,
+}
+
+/// Replay one refill using the same events, ready PCM and device observation.
+/// The reference is external to the trace so traces contain no audio.
+pub fn replay(
+    mut p: Producer,
+    row: Trace,
+    ready: List[Ready],
+    expected: Bytes,
+    mut scratch: Bytes,
+) -> Result[Option[Difference], Error] noalloc {
+    let b = row.block
+    if !fits(0, b.output_frames, list.len(expected) / 8) {
+        return Error(OutOfRange)
+    }
+    observe(mut p, row.device)?
+    let Some(actual) = produce(mut p, ready, mut scratch)? else {
+        return Error(BadArg)
+    }
+    if actual.first != b.first
+        || actual.count != b.count
+        || actual.device_frame != b.device_frame
+        || actual.output_frames != b.output_frames
+        || actual.discard != b.discard
+        || actual.onset != b.onset
+        || actual.onset_device_frame != b.onset_device_frame
+        || actual.queue.depth != b.queue.depth
+        || actual.queue.target != b.queue.target {
+        return Error(BadArg)
+    }
+    for i in 0u64 .. b.output_frames * 2 {
+        let x: u32 = list.word_le(expected, i * 4)
+        let y: u32 = list.word_le(scratch, i * 4)
+        if x != y {
+            return Ok(Some(Difference(
+                frame: b.device_frame + i / 2,
+                channel: i % 2,
+                expected_bits: x,
+                actual_bits: y,
+            )))
+        }
+    }
+    Ok(None)
+}

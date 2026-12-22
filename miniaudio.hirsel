@@ -228,6 +228,11 @@ pub fn pull_null_consumed(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error]
 pub fn device_stats(dev: Device) -> Result[DeviceStats, Error] {
     let mut buf: Bytes = list.with_capacity(40)
     list.fill(mut buf, 40, 0)
+    device_stats_into(dev, mut buf)
+}
+
+/// Read one coherent playback snapshot using at least 40 caller-owned bytes.
+pub fn device_stats_into(dev: Device, mut buf: Bytes) -> Result[DeviceStats, Error] {
     status(native.device_stats(dev.f, dev.p, mut buf))?
     Ok(DeviceStats(
         playback_overruns: list.word_le(buf, 0),

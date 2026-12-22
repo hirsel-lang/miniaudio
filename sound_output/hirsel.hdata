@@ -1,0 +1,20 @@
+pkg_v1.Package(
+    name: "hirsel.ai/sound_output",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Device-clocked stereo playback task for prepared sound plans."),
+    topics: Some(["audio", "playback", "sound"]),
+    charge: ChargeV1,
+    sources: [("sound_output.hirsel", "sound_output")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("miniaudio", Path(package: "hirsel.ai/miniaudio", major: 1, path: "..", authority: [Foreign])),
+        ("sound", Path(package: "hirsel.ai/sound", major: 1, path: "../sound", authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [("tests.hirsel", "tests")],
+        root_limit: Some(134217728),
+        grants: [Clock, Tasks, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio")],
+        runs: [],
+    )),
+)

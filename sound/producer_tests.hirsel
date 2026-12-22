@@ -1,0 +1,291 @@
+fn device(epoch: u64, rate: u64, period: u64) -> sound.DeviceClock {
+    sound.DeviceClock(
+        epoch: epoch,
+        route: epoch,
+        rate: rate,
+        period: period,
+        frames: 0,
+        underruns: 0,
+        observed_ns: 0,
+    )
+}
+
+fn simulation(
+    clock: sound.DeviceClock,
+    cap: u64,
+    policy: sound.Policy,
+) -> Result[sound.Producer, sound.Error] {
+    let plan = sound.prepare(
+        sound.Publication(epoch: clock.epoch, generation: clock.epoch, first: 0),
+        sound.create_mixer(1)?,
+        [clip([0.25f32], true, false)],
+        cap,
+        0,
+    )?
+    sound.producer(take plan, clock, policy)
+}
+
+fn fill_to_target(mut p: sound.Producer, mut dst: Bytes, start: u64) -> Result[(), sound.Error] {
+    let windows: List[sound.Ready] = []
+    loop {
+        let r = bound bytes 0 {
+            sound.produce(mut p, windows, mut dst)
+        }
+        let Some(b) = result.unwrap(r)? else {
+            break
+        }
+        assert(b.output_frames <= 240 && b.output_frames > 0)
+        if b.first <= start && start < b.first + b.count {
+            assert(b.onset == Some(start))
+            let rate = sound.device_clock(p).rate
+            let projected = if rate == 48000 {
+                start
+            } else {
+                (start + 1) * rate / 48000
+            }
+            assert(b.onset_device_frame == Some(projected))
+        }
+        let rate = sound.device_clock(p).rate
+        for i in 0u64 .. b.output_frames {
+            let at = b.device_frame + i
+            let expected = if rate == 48000 {
+                if at < start {
+                    0.0f32
+                } else {
+                    0.25f32
+                }
+            } else {
+                // A zero-initialized two-sample linear interpolator has one
+                // source sample of history before it reaches the DC level.
+                let scaled = (at + 1) * 48000
+                if scaled <= rate {
+                    0.0f32
+                } else if scaled >= 2 * rate {
+                    0.25f32
+                } else {
+                    let part: f32 = float.from_int(scaled - rate)
+                    let base: f32 = float.from_int(rate)
+                    (part / base) * 0.25
+                }
+            }
+            assert(float.eq(read_f32_le(dst, i * 2), expected))
+            assert(float.eq(read_f32_le(dst, i * 2 + 1), expected))
+        }
+        sound.record(mut p, b, 100, 25)
+    }
+    let q = sound.queue(p)
+    assert(q.depth >= q.target && q.depth <= sound.capacity(p))
+    Ok(())
+}
+
+@test
+fn law_producer_periods_rates_and_epochs() -> Result[(), sound.Error] {
+    let mut dst = zero_bytes(240 * 8)
+    for rate in [48000u64, 44100u64, 96000u64, 8000u64, 192000u64] {
+        let mut tick = device(7, rate, 240)
+        let mut p = simulation(tick, 8, sound.policy(8192))?
+        let onset = if rate == 48000 {
+            241u64
+        } else {
+            0u64
+        }
+        sound.enqueue(mut p, event(onset, 0, Start))?
+        fill_to_target(mut p, mut dst, onset)?
+        assert(sound.queue(p).depth == 960)
+        for period in [128u64, 240u64, 256u64, 960u64, 13u64, 299u64, 241u64, 73u64] {
+            tick.period = period
+            tick.frames += order.min(period, sound.queue(p).depth)
+            tick.observed_ns = tick.frames * 1000000000 / rate
+            sound.observe(mut p, tick)?
+            fill_to_target(mut p, mut dst, onset)?
+            let q = sound.queue(p)
+            assert(q.next_frame == q.written * 48000 / rate && q.target == 4 * period)
+            assert(q.age_ns == q.depth * 1000000000 / rate && q.glitches == 0)
+        }
+        let mut bad = tick
+        bad.frames -= 1
+        assert(result.is_err(sound.observe(mut p, bad)))
+        bad = tick
+        bad.frames = sound.queue(p).written + 1
+        assert(result.is_err(sound.observe(mut p, bad)))
+        bad = tick
+        bad.route += 1
+        assert(result.is_err(sound.observe(mut p, bad)))
+        bad = tick
+        bad.rate += 1
+        assert(result.is_err(sound.observe(mut p, bad)))
+        let candidate = simulation(device(8, 44100, 256), 8, sound.policy(8192))?
+        let (mut current, take old, ok) = sound.restart(take p, take candidate)
+        assert(ok && sound.queue(current).written == 0)
+        assert(result.is_err(sound.enqueue(mut current, event(0, 0, Start))))
+        let (_, _, rollback) = sound.restart(take current, take old)
+        assert(!rollback)
+    }
+    Ok(())
+}
+
+@test
+fn law_producer_backpressure_and_recovery() -> Result[(), sound.Error] {
+    let mut tick = device(7, 48000, 240)
+    let mut settings = sound.policy(8192)
+    settings.stable_periods = 2
+    settings.trace_entries = 3
+    let mut p = simulation(tick, 4, settings)?
+    let mut dst = zero_bytes(240 * 8)
+    sound.enqueue(mut p, event(0, 0, Start))?
+    sound.enqueue(mut p, event(30, 0, Gain(target: 0.1, frames: 0)))?
+    sound.enqueue(mut p, event(30, 0, Gain(target: 1.0, frames: 0)))?
+    assert(result.is_err(sound.enqueue(mut p, event(0, 0, Start))))
+    sound.enqueue(mut p, event(90, 0, Mute(true)))?
+    sound.enqueue(mut p, event(120, 0, Stop))?
+    sound.enqueue(mut p, event(110, 0, Stop))?
+    let windows: List[sound.Ready] = []
+    let b = option.unwrap(sound.produce(mut p, windows, mut dst)?)
+    assert(b.count == 240 && b.queue.rejected == 1)
+    for i in 0u64 .. 240u64 {
+        let v = if i < 90 {
+            0.25f32
+        } else {
+            0.0f32
+        }
+        assert(float.eq(read_f32_le(dst, i * 2), v))
+    }
+    sound.enqueue(mut p, event(240, 0, Mute(false)))?
+    let _ = sound.produce(mut p, windows, mut dst)?
+    assert(float.eq(read_f32_le(dst, 0), 0.0))
+    tick.frames = 2880
+    tick.underruns = 2400
+    tick.observed_ns = 60000000
+    sound.observe(mut p, tick)?
+    let q = sound.queue(p)
+    assert(q.glitch_run_frames == 2400 && q.target == 1200 && q.depth == 0)
+    sound.enqueue(mut p, event(500, 0, Start))?
+    fill_to_target(mut p, mut dst, 2880)?
+    assert(sound.queue(p).late == 1 && sound.queue(p).discarded == 2400)
+    assert(sound.trace_count(p) == 3 && option.is_none(sound.trace(p, 3)))
+    assert(option.unwrap(sound.trace(p, 0)).block.first == 3360)
+    for i in 1u64 .. 9u64 {
+        tick.frames += 240
+        tick.observed_ns += 5000000
+        sound.observe(mut p, tick)?
+        let expected = order.max(2u64, 5 - i / 2)
+        assert(sound.queue(p).target == 240 * expected && sound.queue(p).glitch_run_frames == 0)
+        fill_to_target(mut p, mut dst, 2880)?
+    }
+    Ok(())
+}
+
+@test
+fn law_producer_trace_replay() -> Result[(), sound.Error] {
+    let mut tick = device(7, 48000, 128)
+    let mut p = simulation(tick, 8, sound.policy(8192))?
+    let mut dst = zero_bytes(240 * 8)
+    let mut expected = zero_bytes(240 * 8)
+    let windows: List[sound.Ready] = []
+    sound.enqueue(mut p, event(63, 0, Start))?
+    let b = option.unwrap(sound.produce(mut p, windows, mut expected)?)
+    sound.record(mut p, b, 4999999, 2)
+    tick.frames = 128
+    tick.observed_ns = 2666667
+    sound.observe(mut p, tick)?
+    let row = option.unwrap(sound.trace(p, 0))
+    assert(
+        row.onset_observed_ns == Some(tick.observed_ns)
+            && row.block.onset_device_frame == Some(63u64),
+    )
+    assert(row.render_ns == 4999999 && row.submit_ns == 2 && row.over_budget)
+    for wrong in [false, true] {
+        let mut sim = simulation(row.device, 8, sound.policy(8192))?
+        sound.enqueue(mut sim, event(63, 0, Start))?
+        if wrong {
+            expected[71 * 8 + 4] = 1
+            expected[73 * 8] = 1
+        }
+        let r = bound bytes 0 {
+            sound.replay(mut sim, row, windows, expected, mut dst)
+        }
+        let diff = result.unwrap(r)?
+        if wrong {
+            let mismatch = option.unwrap(diff)
+            assert(mismatch.frame == 71 && mismatch.channel == 1)
+            assert(mismatch.expected_bits != mismatch.actual_bits)
+        } else {
+            assert(option.is_none(diff))
+        }
+    }
+    Ok(())
+}
+
+// A three-frame stream checks phase, channel order and the interpolation
+// boundary across refills. The reference uses absolute integer time.
+fn sample_at(index: u64) -> f32 {
+    if index < 120 || index >= 123 {
+        return 0.0
+    }
+    let v: f32 = float.from_int(index - 119)
+    v * 0.25
+}
+
+@test
+fn law_producer_stream_phase() -> Result[(), sound.Error] {
+    for rate in [44100u64, 96000u64] {
+        let mut tick = device(7, rate, 60)
+        let plan = sound.prepare(
+            sound.Publication(epoch: 7, generation: 1, first: 0),
+            sound.create_mixer(1)?,
+            [sound.Input(format: format(2), spatial: false, source: Stream)],
+            4,
+            1,
+        )?
+        let mut p = sound.producer(take plan, tick, sound.policy(1024))?
+        let windows: List[
+            sound.Ready,
+        ] = [
+            sound.Ready(
+                slot: 0,
+                span: span(119, 3),
+                offset: 0,
+                format: format(2),
+                pcm: pack_f32_le([0.25f32, -0.25f32, 0.5f32, -0.5f32, 0.75f32, -0.75f32]),
+            ),
+        ]
+        assert(sound.accepts(p, windows))
+        sound.enqueue(mut p, event(119, 0, Start))?
+        let mut dst = zero_bytes(240 * 8)
+        for n in [240u64, 1u64, 7u64, 59u64] {
+            if n != 240 {
+                tick.frames += n
+                tick.observed_ns = tick.frames * 1000000000 / rate
+                sound.observe(mut p, tick)?
+            }
+            let r = bound bytes 0 {
+                sound.produce(mut p, windows, mut dst)
+            }
+            let b = option.unwrap(result.unwrap(r)?)
+            sound.record(mut p, b, 0, 0)
+            assert(b.output_frames == n)
+            for i in 0u64 .. n {
+                let t = (b.device_frame + i + 1) * 48000
+                let right = t / rate
+                let a = sample_at(int.saturating_sub(right, 1))
+                let frac: f32 = float.from_int(t % rate)
+                let denom: f32 = float.from_int(rate)
+                let expected = a + (sample_at(right) - a) * (frac / denom)
+                assert(float.eq(read_f32_le(dst, i * 2), expected))
+                assert(float.eq(read_f32_le(dst, i * 2 + 1), 0.0 - expected))
+            }
+        }
+        let row = option.unwrap(sound.trace(p, 0))
+        assert(row.block.onset_device_frame == Some(120 * rate / 48000))
+        tick.frames = 240
+        tick.observed_ns = tick.frames * 1000000000 / rate
+        sound.observe(mut p, tick)?
+        let first = option.unwrap(sound.trace(p, 0))
+        assert(option.is_none(first.onset_observed_ns) == (rate == 96000))
+        tick.frames = 241
+        tick.observed_ns = tick.frames * 1000000000 / rate
+        sound.observe(mut p, tick)?
+        assert(!option.is_none(option.unwrap(sound.trace(p, 0)).onset_observed_ns))
+    }
+    Ok(())
+}

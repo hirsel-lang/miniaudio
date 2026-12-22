@@ -1,0 +1,270 @@
+//! Native driver for the sound producer. Only the device task touches the playback ring.
+pub opaque type Output: send {
+    dev: miniaudio.Device,
+    producer: sound.Producer,
+    clock: Clock,
+    windows: List[sound.Ready],
+    stats: Bytes,
+    pcm: Bytes,
+    candidate: u64,
+    repeats: u64,
+}
+
+pub type Finished: send {
+    device: miniaudio.Device,
+    producer: sound.Producer,
+    stats: miniaudio.DeviceStats,
+}
+
+pub fn open_output(
+    f: Foreign[miniaudio.Audio],
+    clock: Clock,
+    target: miniaudio.DeviceTarget,
+    use_null: bool,
+    take producer: sound.Producer,
+    take windows: List[sound.Ready],
+) -> Result[Output, miniaudio.Error] waits {
+    let c = sound.device_clock(producer)
+    if c.rate != miniaudio.SAMPLE_RATE
+        || c.frames != 0
+        || sound.queue(producer).written != 0
+        || !sound.accepts(producer, windows) {
+        return Error(BadArg)
+    }
+    let dev = miniaudio.open_device_on(f, Playback, target, 2, sound.capacity(producer), use_null)?
+    let mut stats: Bytes = list.new()
+    list.fill(mut stats, 40, 0)
+    let mut pcm: Bytes = list.new()
+    list.fill(mut pcm, sound.QUANTUM * 8, 0)
+    Ok(Output(
+        dev: take dev,
+        producer: take producer,
+        clock: clock,
+        windows: take windows,
+        stats: take stats,
+        pcm: take pcm,
+        candidate: 0,
+        repeats: 0,
+    ))
+}
+
+fn snapshot(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] {
+    if miniaudio.device_state(out.dev) == miniaudio.Lost {
+        return Error(InvalidState)
+    }
+    let stats = miniaudio.device_stats_into(out.dev, mut out.stats)?
+    let mut tick = sound.device_clock(out.producer)
+    let delta = stats.callback_frames_total - tick.frames
+    if delta > 0 {
+        if delta != out.candidate {
+            out.candidate = delta
+            out.repeats = 0
+        }
+        out.repeats += 1
+        // A single observation can cover several hardware callbacks.
+        if delta < tick.period || out.repeats >= 3 {
+            tick.period = delta
+        }
+    }
+    tick.frames = stats.callback_frames_total
+    tick.underruns = stats.playback_underruns
+    tick.observed_ns = host.mono_ns(out.clock)
+    match sound.observe(mut out.producer, tick) {
+        Ok(()) => Ok(tick),
+        Error(_) => Error(InvalidState),
+    }
+}
+
+pub fn service(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] {
+    let tick = snapshot(mut out)?
+    refill(mut out, 32)?
+    Ok(tick)
+}
+
+fn refill(mut out: Output, limit: u64) -> Result[(), miniaudio.Error] {
+    for _ in 0u64 .. limit {
+        let start = host.mono_ns(out.clock)
+        let block = match sound.produce(mut out.producer, out.windows, mut out.pcm) {
+            Error(_) => return Error(BadArg),
+            Ok(None) => break,
+            Ok(Some(b)) => b,
+        }
+        let rendered = host.mono_ns(out.clock)
+        if !block.discard {
+            let count = miniaudio.push_playback(
+                mut out.dev,
+                list.slice(out.pcm, 0, block.output_frames * 8),
+            )?
+            if count != block.output_frames {
+                return Error(OutOfRange)
+            }
+        }
+        sound.record(mut out.producer, block, rendered - start, host.mono_ns(out.clock) - rendered)
+    }
+    Ok(())
+}
+
+pub fn prime(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] waits {
+    if miniaudio.device_state(out.dev) != miniaudio.Stopped {
+        return Error(InvalidState)
+    }
+    let _ = snapshot(mut out)?
+    let target = sound.queue(out.producer).target
+    refill(mut out, (target + sound.QUANTUM - 1) / sound.QUANTUM)?
+    let q = sound.queue(out.producer)
+    if q.depth < q.target {
+        return Error(OutOfRange)
+    }
+    miniaudio.start_device(mut out.dev)?
+    snapshot(mut out)
+}
+
+pub fn finish(take out: Output) -> Result[Finished, miniaudio.Error] waits {
+    let Output(
+        dev: mut dev,
+        producer: take producer,
+        clock: _,
+        windows: _,
+        stats: mut stats,
+        pcm: _,
+        candidate: _,
+        repeats: _,
+    ) = take out
+    miniaudio.stop_device(mut dev)?
+    let final = miniaudio.device_stats_into(dev, mut stats)?
+    Ok(Finished(device: take dev, producer: take producer, stats: final))
+}
+
+pub opaque type InputPort: send {
+    normal: Sender[sound.Event],
+    priority: Sender[sound.Event],
+    windows: Sender[List[sound.Ready]],
+}
+
+pub opaque type PlaybackTask {
+    input: InputPort,
+    terminate: Sender[()],
+    started: sound.DeviceClock,
+    handle: Task[Result[Finished, miniaudio.Error]],
+}
+
+type Work: send {
+    output: Output,
+    normal: Receiver[sound.Event],
+    priority: Receiver[sound.Event],
+    windows: Receiver[List[sound.Ready]],
+    terminate: Receiver[()],
+    started: Sender[Result[sound.DeviceClock, miniaudio.Error]],
+}
+
+pub fn input_port(player: PlaybackTask) -> InputPort {
+    InputPort(
+        normal: channel.sender(player.input.normal),
+        priority: channel.sender(player.input.priority),
+        windows: channel.sender(player.input.windows),
+    )
+}
+
+pub fn started(player: PlaybackTask) -> sound.DeviceClock noalloc {
+    player.started
+}
+
+pub fn post(port: InputPort, e: sound.Event) -> Result[(), SendError[sound.Event]] noalloc {
+    if sound.urgent(e.action) {
+        channel.try_send(port.priority, e)
+    } else {
+        channel.try_send(port.normal, e)
+    }
+}
+
+pub fn supply(
+    port: InputPort,
+    take windows: List[sound.Ready],
+) -> Result[(), SendError[List[sound.Ready]]] noalloc {
+    channel.try_send(port.windows, take windows)
+}
+
+fn drain(mut out: Output, events: Receiver[sound.Event]) {
+    let n = channel.depth(events)
+    for _ in 0u64 .. n {
+        if let Ok(e) = channel.try_receive(events) {
+            let _ = sound.enqueue(mut out.producer, e)
+        }
+    }
+}
+
+fn drive(take work: Work) -> Result[Finished, miniaudio.Error] waits {
+    let Work(
+        output: mut out,
+        normal: take normal,
+        priority: take priority,
+        windows: take windows,
+        terminate: take terminate,
+        started: take started,
+    ) = take work
+    let boot = prime(mut out)
+    if result.is_err(channel.try_send(started, boot)) {
+        return Error(InvalidState)
+    }
+    let mut tick = boot?
+    loop {
+        let sleep = order.min(2000000u64, tick.period * 1000000000 / tick.rate / 4)
+        match channel.receive_until(terminate, At(out.clock, tick.observed_ns + sleep)) {
+            Ok(()) => break,
+            Error(Closed) => break,
+            Error(Empty) => {},
+        }
+        tick = snapshot(mut out)?
+        drain(mut out, normal)
+        drain(mut out, priority)
+        if let Ok(take batch) = channel.try_receive(windows) {
+            if sound.accepts(out.producer, batch) {
+                out.windows = take batch
+            }
+        }
+        refill(mut out, 32)?
+    }
+    finish(take out)
+}
+
+pub fn launch(tasks: Tasks, take output: Output) -> Result[PlaybackTask, miniaudio.Error] waits {
+    let (a, normal): (Sender[sound.Event], Receiver[sound.Event]) = channel.new(128)
+    let (b, priority): (Sender[sound.Event], Receiver[sound.Event]) = channel.new(32)
+    let (c, windows): (Sender[List[sound.Ready]], Receiver[List[sound.Ready]]) = channel.new(2)
+    let (d, terminate): (Sender[()], Receiver[()]) = channel.new(1)
+    let (
+        started,
+        boot,
+    ): (
+        Sender[Result[sound.DeviceClock, miniaudio.Error]],
+        Receiver[Result[sound.DeviceClock, miniaudio.Error]],
+    ) = channel.new(1)
+    let work = Work(
+        output: take output,
+        normal: take normal,
+        priority: take priority,
+        windows: take windows,
+        terminate: take terminate,
+        started: take started,
+    )
+    let handle = task.spawn(tasks, bytes 4194304, take work, drive)
+    let stamp = match channel.receive(boot) {
+        Ok(result) => result?,
+        Error(_) => return Error(InvalidState),
+    }
+    Ok(PlaybackTask(
+        input: InputPort(normal: take a, priority: take b, windows: take c),
+        terminate: take d,
+        started: stamp,
+        handle: take handle,
+    ))
+}
+
+pub fn shutdown(take player: PlaybackTask) -> Result[Finished, miniaudio.Error] waits {
+    let PlaybackTask(input: _, terminate: take tx, started: _, handle: take handle) = take player
+    let _ = channel.try_send(tx, ())
+    match task.join(take handle) {
+        Ok(take done) => take done,
+        Error(_) => Error(InvalidState),
+    }
+}

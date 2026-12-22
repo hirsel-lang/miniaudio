@@ -1,0 +1,148 @@
+fn zero_bytes(size: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(size)
+    list.fill(mut b, size, 0)
+    b
+}
+
+fn pack_f32_le(samples: List[f32]) -> Bytes {
+    let n = list.len(samples)
+    let mut out: Bytes = list.with_capacity(n * 4)
+    for i in 0u64 .. n {
+        std.codec.put_f32(mut out, samples[i])
+    }
+    out
+}
+
+fn read_f32_le(buf: Bytes, sample_index: u64) -> f32 {
+    let bits: u32 = list.word_le(buf, sample_index * 4)
+    float.from_bits32(bits)
+}
+
+fn test_output(
+    f: Foreign[miniaudio.Audio],
+    clock: Clock,
+) -> Result[sound_output.Output, miniaudio.Error] waits {
+    let mono = sound.Format(rate: 48000, channels: 1)
+    let bed = sound.Input(
+        format: mono,
+        spatial: false,
+        source: Clip(pcm: pack_f32_le([0.125f32]), looping: true),
+    )
+    let cue = sound.Input(
+        format: mono,
+        spatial: false,
+        source: Clip(pcm: pack_f32_le([0.5f32]), looping: false),
+    )
+    let plan = result
+        .unwrap(sound.prepare(
+        sound.Publication(epoch: 3, generation: 1, first: 0),
+        result.unwrap(sound.create_mixer(2)),
+        [take bed, take cue],
+        16,
+        0,
+    ))
+    let start = sound.DeviceClock(
+        epoch: 3,
+        route: 9,
+        rate: 48000,
+        period: 256,
+        frames: 0,
+        underruns: 0,
+        observed_ns: 0,
+    )
+    let mut p = result.unwrap(sound.producer(take plan, start, sound.policy(8192)))
+    result.unwrap(sound.enqueue(mut p, sound.Event(epoch: 3, frame: 0, slot: 0, action: Start)))
+    sound_output.open_output(f, clock, SystemDefault, true, take p, [])
+}
+
+type Trigger: send {
+    port: sound_output.InputPort,
+    clock: Clock,
+    start: u64
+}
+
+fn trigger(take t: Trigger) -> u64 waits {
+    host.sleep_until(t.clock, t.start + 20000000)
+    result
+        .unwrap(sound_output.post(
+        t.port,
+        sound.Event(epoch: 3, frame: 3000, slot: 1, action: Start),
+    ))
+    host.mono_ns(t.clock)
+}
+
+@test
+fn law_playback_keeps_48k_through_a_100ms_render_stall(
+    tasks: Tasks,
+    f: Foreign[miniaudio.Audio],
+    clock: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    let player = sound_output.launch(tasks, test_output(f, clock)?)?
+    let before = sound_output.started(player)
+    let start = host.mono_ns(clock)
+    let input = task.spawn(
+        tasks,
+        bytes 262144,
+        Trigger(port: sound_output.input_port(player), clock: clock, start: start),
+        trigger,
+    )
+    host.sleep_until(clock, start + 100000000)
+    let resumed = host.mono_ns(clock)
+    let sent = result.unwrap(task.join(take input))
+    assert(sent >= start + 20000000 && sent < resumed)
+    let done = sound_output.shutdown(take player)?
+    let sound_output.Finished(device: mut dev, producer: take p, stats: stats) = take done
+    let frames = stats.callback_frames_total - before.frames
+    let expected = (resumed - start) * 48000 / 1000000000
+    assert(frames + 960 >= expected && frames <= expected + 960)
+    assert(stats.playback_underruns == 0 && stats.playback_overruns == 0)
+    let q = sound.queue(p)
+    assert(q.written > 4800 && q.late == 0 && q.rejected == 0)
+    let mut onset = false
+    for i in 0u64 .. sound.trace_count(p) {
+        let row = option.unwrap(sound.trace(p, i))
+        if row.block.onset == Some(3000u64) {
+            assert(row.block.first <= 3000 && row.block.first + row.block.count > 3000)
+            assert(row.block.queue.depth < 1024 && row.device.observed_ns < resumed)
+            assert(row.block.onset_device_frame == Some(3000u64))
+            let crossed = option.unwrap(row.onset_observed_ns)
+            assert(crossed >= sent && crossed < resumed)
+            onset = true
+        }
+    }
+    assert(onset)
+    let mut pcm = zero_bytes(8192 * 8)
+    let count = miniaudio.pull_null_consumed(mut dev, mut pcm)?
+    miniaudio.close_device(take dev)
+    assert(count >= 3840)
+    for i in 0u64 .. count {
+        let sample = if i == 3000 {
+            0.625f32
+        } else {
+            0.125f32
+        }
+        assert(
+            float.eq(read_f32_le(pcm, i * 2), sample)
+                && float.eq(read_f32_le(pcm, i * 2 + 1), sample),
+        )
+    }
+    Ok(())
+}
+
+@test
+fn law_stalled_producer_grows_queue(
+    f: Foreign[miniaudio.Audio],
+    clock: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    let mut out = test_output(f, clock)?
+    let _ = sound_output.prime(mut out)?
+    host.sleep_until(clock, host.mono_ns(clock) + 60000000)
+    let starved = sound_output.service(mut out)?
+    assert(starved.underruns > 0)
+    let done = sound_output.finish(take out)?
+    let q = sound.queue(done.producer)
+    assert(q.target == 1280 && q.depth == q.target)
+    assert(q.glitches == 1 && q.discarded == starved.underruns)
+    assert(done.stats.playback_overruns == 0)
+    Ok(())
+}

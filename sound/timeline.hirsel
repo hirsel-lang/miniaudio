@@ -23,7 +23,12 @@ pub type Publication {
     generation: u64
 }
 
-pub type Action = Start | Stop | Gain(target: f32, frames: u64) | Pan(target: f32, frames: u64)
+pub type Action =
+    Start
+    | Stop
+    | Mute(bool)
+    | Gain(target: f32, frames: u64)
+    | Pan(target: f32, frames: u64)
 
 pub type Event {
     epoch: u64,
@@ -50,6 +55,7 @@ type Track: send {
     gain: Ramp,
     pan: Ramp,
     playing: bool,
+    muted: bool,
     position: u64,
     window: u64,
     impulse: List[(f32, f32)],
@@ -134,6 +140,7 @@ pub fn prepare(
                 gain: ramp(1.0),
                 pan: ramp(0.0),
                 playing: false,
+                muted: false,
                 position: 0,
                 window: 0,
                 impulse: take impulse,
@@ -181,6 +188,7 @@ fn valid_action(action: Action) -> bool noalloc {
         Pan(target: p, frames: _) => float.ge(p, -1.0) && float.le(p, 1.0),
         Start => true,
         Stop => true,
+        Mute(_) => true,
     }
 }
 
@@ -252,6 +260,9 @@ fn apply(mut track: Track, action: Action) noalloc {
         },
         Stop => {
             track.playing = false
+        },
+        Mute(value) => {
+            track.muted = value
         },
         Gain(target: target, frames: n) => aim(mut track.gain, target, n),
         Pan(target: target, frames: n) => aim(mut track.pan, target, n),
@@ -329,6 +340,9 @@ fn voice_sample(
     }
     let gain = advance(mut track.gain)
     let pan = advance(mut track.pan)
+    if track.muted {
+        return (0.0, 0.0)
+    }
     (l * gain * (1.0 - std.float.max_f32(0.0, pan)), r * gain * (1.0 + std.float.min_f32(0.0, pan)))
 }
 
