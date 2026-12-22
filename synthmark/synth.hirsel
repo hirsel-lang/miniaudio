@@ -1,0 +1,318 @@
+// Adapted from Google SynthMark source/synth, Copyright (C) 2016 The Android Open Source Project.
+// Apache-2.0, see LICENSE.apache-2.0. Hirsel port with persistent eight-frame filter phase.
+const PERIOD: f32 = 1.0f32 / 48000.0
+
+const PI: f64 = 3.141592653589793
+
+type Stage = Idle | Attack | Decay | Sustain | Release
+
+type Envelope {
+    stage: Stage,
+    level: f32,
+    increment: f32,
+    decay: f32
+}
+
+type Filter {
+    x1: f32,
+    x2: f32,
+    y1: f64,
+    y2: f64,
+    a0: f32,
+    a1: f32,
+    b1: f32,
+    b2: f32
+}
+
+type Voice {
+    pitch: f32,
+    vibrato: f32,
+    saw: f32,
+    square: f32,
+    low: Envelope,
+    amp: Envelope,
+    held: f32,
+    filter: Filter,
+    left: f32,
+    right: f32,
+    last: f32,
+    hz: f32,
+}
+
+pub opaque type Synth {
+    seed: u64,
+    voices: List[Voice],
+    table: List[f32],
+    release: f32,
+    active: u64,
+    gate: bool,
+    index: u64,
+}
+
+fn random(mut seed: u64) -> f64 noalloc {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    let upper: f64 = float.from_int(seed >> 32)
+    upper / 4294967296.0
+}
+
+fn scaler(seconds: f32) -> f32 noalloc {
+    float.narrow(std.float.pow(1.0 / 32768.0, 1.0 / float.widen(seconds * 48000.0)))
+}
+
+fn envelope(attack: f64, decay: f64) -> Envelope noalloc {
+    Envelope(
+        stage: Idle,
+        level: 0.0,
+        increment: PERIOD / float.narrow(attack),
+        decay: scaler(float.narrow(decay)),
+    )
+}
+
+pub fn create() -> Synth {
+    let mut voices: List[Voice] = list.with_capacity(1024)
+    let mut seed = 99887766u64
+    for _ in 0u64 .. 1024u64 {
+        let fa = 0.05 + 0.2 * random(mut seed)
+        let fd = 7.0 + random(mut seed)
+        let aa = 0.02 + 0.05 * random(mut seed)
+        let ad = 1.0 + 0.2 * random(mut seed)
+        list.push(
+            mut voices,
+            Voice(
+                pitch: 60.0,
+                vibrato: 0.0,
+                saw: 0.0,
+                square: 0.0,
+                low: envelope(fa, fd),
+                amp: envelope(aa, ad),
+                held: 0.0,
+                filter: Filter(
+                    x1: 0.0,
+                    x2: 0.0,
+                    y1: 0.0,
+                    y2: 0.0,
+                    a0: 0.0,
+                    a1: 0.0,
+                    b1: 0.0,
+                    b2: 0.0,
+                ),
+                left: 0.0,
+                right: 0.0,
+                last: 60.0,
+                hz: 261.625549,
+            ),
+        )
+    }
+    let mut table: List[f32] = list.with_capacity(66)
+    for i in 0u64 .. 66u64 {
+        let x: f64 = float.from_int(i)
+        list.push(mut table, float.narrow(std.float.pow(2.0, x / 64.0)))
+    }
+    Synth(
+        seed: seed,
+        voices: take voices,
+        table: take table,
+        release: scaler(2.5),
+        active: 0,
+        gate: false,
+        index: 0,
+    )
+}
+
+pub fn notes(mut s: Synth, n: u64) noalloc {
+    assert(n > 0 && n <= 1024)
+    s.gate = true
+    s.active = n
+    let pitches = [60.0f32, 64.0f32, 67.0f32, 69.0f32]
+    let count: f32 = float.from_int(n)
+    let amp = 0.5f32 / count
+    for i in 0u64 .. n {
+        s.voices[i].pitch = pitches[i % 4] + 0.03 * float.narrow(random(mut s.seed))
+        let pos: f32 = float.from_int(i)
+        let pan = if n > 1 {
+            pos / (count - 1.0)
+        } else {
+            1.0
+        }
+        s.voices[i].left = amp * pan
+        s.voices[i].right = if n > 1 {
+            amp * (1.0 - pan)
+        } else {
+            amp
+        }
+    }
+}
+
+pub fn off(mut s: Synth) noalloc {
+    s.gate = false
+}
+
+fn next(mut e: Envelope, gate: bool, release: f32) -> f32 noalloc {
+    let before = e.level
+    match e.stage {
+        Idle => {
+            if gate {
+                e.stage = Attack
+            }
+        },
+        Attack => {
+            e.level += e.increment
+            if float.ge(e.level, 1.0) {
+                e.level = 1.0
+                e.stage = Decay
+            } else if !gate {
+                e.stage = Release
+            }
+            return e.level
+        },
+        Decay => {
+            e.level = e.level * e.decay
+            if !gate {
+                e.stage = Release
+            } else if float.lt(e.level, 0.4) {
+                e.level = 0.4
+                e.stage = Sustain
+            }
+        },
+        Sustain => {
+            if !gate {
+                e.stage = Release
+            }
+        },
+        Release => {
+            e.level = e.level * release
+            if gate {
+                e.stage = Attack
+            } else if float.lt(float.widen(e.level), 1.0 / 63095.73444801943) {
+                e.level = 0.0
+                e.stage = Idle
+            }
+        },
+    }
+    before
+}
+
+fn sine(phase: f32) -> f32 noalloc {
+    let p = float.widen(phase)
+    let x = if float.gt(p, PI * 0.5) {
+        float.narrow(PI - p)
+    } else if float.lt(p, -1.5707963267948966) {
+        float.narrow(0.0 - (PI + p))
+    } else {
+        phase
+    }
+    let y = x * x
+    let a = 1.0f32 / 6.0
+    let b = a / 20.0
+    let c = b / 42.0
+    let d = c / 72.0
+    let e = d / 110.0
+    x * (y * (y * (y * (y * (y * (0.0 - e) + d) - c) + b) - a) + 1.0)
+}
+
+fn cosine(phase: f32) -> f32 noalloc {
+    let y = phase * phase
+    let a = 0.5f32
+    let b = a / 12.0
+    let c = b / 30.0
+    let d = c / 56.0
+    let e = d / 90.0
+    1.0 + y * (y * (y * (y * (y * (0.0 - e) + d) - c) + b) - a)
+}
+
+fn coefficients(mut f: Filter, hz: f32) noalloc {
+    let omega = 2.0f32 * 3.141592653589793 * (hz * PERIOD)
+    let cos = cosine(omega)
+    let alpha = sine(omega) / 4.0
+    let scalar = 1.0f32 / (1.0 + alpha)
+    f.a0 = (1.0 - cos) * 0.5 * scalar
+    f.a1 = (1.0 - cos) * scalar
+    f.b1 = -2.0f32 * cos * scalar
+    f.b2 = (1.0 - alpha) * scalar
+}
+
+fn filter(mut f: Filter, sample: f32, index: u64) -> f32 noalloc {
+    let finite = f.a0 * sample + f.a1 * f.x1 + f.a0 * f.x2
+    let y = float.narrow(float.widen(finite) - float.widen(f.b1) * f.y1 - float.widen(f.b2) * f.y2)
+    f.x2 = f.x1
+    f.x1 = sample
+    f.y2 = f.y1
+    f.y1 = float.widen(y)
+    if index == 7 {
+        f.y1 += float.widen(1.0e-26f32)
+        f.y2 -= float.widen(1.0e-26f32)
+    }
+    y
+}
+
+fn phase(mut p: f32, delta: f32) -> f32 noalloc {
+    let v = p
+    p += delta
+    if float.gt(p, 1.0) {
+        p -= 2.0
+    }
+    v
+}
+
+fn frequency(mut v: Voice, table: List[f32]) -> f32 noalloc {
+    let vibrato = phase(mut v.vibrato, 12.0 * PERIOD)
+    let pitch = sine(float.narrow(float.widen(vibrato) * PI)) * 0.03 + v.pitch
+    if !float.eq(v.last, pitch) {
+        let octave = float.narrow(float.widen(pitch - 60.0) * (1.0 / 12.0))
+        let base = float.floor(octave)
+        let x = (octave - base) * 64.0
+        let i: u64 = match (float.to_int(float.floor(x)) : Result[u64, FloatError]) {
+            Ok(k) => k,
+            Error(_) => fail("pitch")
+        }
+        let value = table[i] + (x - float.floor(x)) * (table[i + 1] - table[i])
+        let scale = if float.lt(base, 0.0) {
+            0.5f32
+        } else {
+            1.0f32
+        }
+        v.hz = float.narrow(261.625549 * float.widen(value)) * scale
+        v.last = pitch
+    }
+    v.hz
+}
+
+fn sample(mut v: Voice, table: List[f32], gate: bool, release: f32, index: u64) -> f32 noalloc {
+    let hz = frequency(mut v, table)
+    // Stock DPW negates positive increments, selecting the phase branch for every pitch here.
+    let saw = phase(mut v.saw, 2.0 * hz * PERIOD)
+    let inc = 2.0f32 * (hz * 1.0001) * PERIOD
+    let a = phase(mut v.square, inc)
+    let mut b = a + 1.0
+    if float.ge(b, 1.0) {
+        b -= 2.0
+    }
+    let square = (0.92f32 + inc) * (a - b)
+    let low = next(mut v.low, gate, release)
+    if index == 0 {
+        coefficients(mut v.filter, low * 3000.0 + 400.0)
+    }
+    let y = filter(mut v.filter, saw * 0.6 + square * 0.4, index)
+    let level = next(mut v.amp, gate, release)
+    // SynthTools::multiplyBuffers reads input2[0] throughout the eight-frame vector.
+    if index == 0 {
+        v.held = level
+    }
+    y * v.held
+}
+
+pub fn render(mut s: Synth, mut pcm: Bytes, frames: u64) noalloc {
+    assert(frames <= list.len(pcm) / 8)
+    for i in 0u64 .. frames {
+        let mut l = 0.0f32
+        let mut r = 0.0f32
+        for j in 0u64 .. s.active {
+            let y = sample(mut s.voices[j], s.table, s.gate, s.release, s.index)
+            l += y * s.voices[j].left
+            r += y * s.voices[j].right
+        }
+        list.set_word_le(mut pcm, i * 8, float.to_bits32(l))
+        list.set_word_le(mut pcm, i * 8 + 4, float.to_bits32(r))
+        s.index = (s.index + 1) % 8
+    }
+}

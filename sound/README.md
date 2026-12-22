@@ -133,3 +133,53 @@ lower-level spatial mixer with its native build. Neither measures deadlines.
 The HRTF data are from Bill Gardner and Keith Martin, MIT Media Lab,
 *HRTF Measurements of a KEMAR Dummy-Head Microphone*, May 1994.
 See [notices](../NOTICES.md) and [terms](../vendor/kemar/LICENSE).
+
+## Prepared stereo graphs
+
+Call `route` on a fresh plan, or give a `Build` request to `build` on a
+worker. Both prepare the whole schedule, delay storage and reusable scratch
+before publication. The existing `render` call evaluates that schedule
+between the per-slot controls and the master reverb. Without a graph it
+sums the slots in order as before.
+
+```hirsel
+fn align(take plan: sound.Plan) -> Result[sound.Plan, sound.Error] {
+    let nodes: List[sound.Node] = [
+        Tap(0),
+        Processing(input: 0, frames: 96),
+        Parallel(a: 0, b: 1),
+    ]
+    sound.route(take plan, nodes, 2, sound.GraphBounds(scratch_pairs: 2, delay_pairs: 192))
+}
+```
+
+Here both copies of a unit impulse arrive together 96 frames later. The
+delay pool holds 96 stereo pairs for processing and 96 for compensation.
+Node references are zero-based and can point forward or backward.
+
+| Node | Behavior |
+| --- | --- |
+| Tap | Read a slot once per frame after spatial processing, gain and pan. Repeated taps share its sample. |
+| Scale | Multiply both channels by a finite gain. |
+| Processing | Delay by the given frames and add them to the path's processing latency. |
+| Parallel | Sum related paths after delaying the earlier one by the difference in processing latency. |
+| Acoustic | Delay intentionally. Parallel preserves this offset. |
+| Bus | Sum unrelated paths immediately and start a new alignment group at zero latency. |
+| Feedback | Read at least one frame of history and write the current input after the frame is complete. Start a new alignment group. |
+
+All nodes process stereo f32 at 48 kHz. Fan-in is at most two. Preparation
+rejects more than 1,024 nodes, unreachable nodes, bad references and cycles
+that remain after removing feedback writes. Invalid graphs return `BadArg`.
+The supplied bounds cover live scratch pairs and total delay pairs, including
+compensation. The latter has a hard ceiling of 16,777,216. Exceeding storage
+returns `OutOfRange`. These counts exclude the original plan, per-track
+sample, operation descriptors and preparation workspace. `graph_cost` reports
+the allocated pairs and output processing latency. It does not bound the
+wall-clock time of a call.
+
+On a control task spawn `sound.build` with a `sound.Build`, then hand the
+completed candidate to the producer. Call `publish` at its boundary and
+send the unused owner to a worker running `sound.retire`. Joins and task
+creation belong outside render. Publication replaces the whole plan,
+including history. The caller schedules gain ramps for audible transitions.
+The [worker law](../synthmark/tests.hirsel) exercises ownership and retirement.

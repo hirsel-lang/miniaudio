@@ -4,6 +4,7 @@ Native 48 kHz playback and capture. The mixer, spatial types and DSP functions
 now live in [hirsel.ai/sound](sound/README.md). Use the sound package for
 rendering and the miniaudio package for device I/O. Both accept interleaved
 little-endian f32 PCM.
+See the [prepared graph example](sound/README.md#prepared-stereo-graphs) and [SynthMark suite](synthmark/README.md).
 
 ## Device I/O
 

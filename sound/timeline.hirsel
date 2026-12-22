@@ -54,6 +54,7 @@ type Track: send {
     window: u64,
     impulse: List[(f32, f32)],
     fade: f32,
+    sample: (f32, f32),
 }
 
 pub opaque type Plan: send {
@@ -62,6 +63,7 @@ pub opaque type Plan: send {
     mixer: Mixer,
     inputs: List[Input],
     tracks: List[Track],
+    routing: Routing,
     max_events: u64,
     max_windows: u64,
 }
@@ -136,6 +138,7 @@ pub fn prepare(
                 window: 0,
                 impulse: take impulse,
                 fade: fade,
+                sample: (0.0, 0.0),
             ),
         )
     }
@@ -145,6 +148,7 @@ pub fn prepare(
         mixer: take mixer,
         inputs: take inputs,
         tracks: take tracks,
+        routing: direct(),
         max_events: max_events,
         max_windows: max_windows,
     ))
@@ -345,6 +349,7 @@ pub fn render(
             window += 1
         }
     }
+    let routed = list.len(plan.routing.ops) > 0
     let mut event = 0u64
     for i in 0u64 .. span.count {
         let frame = span.first + i
@@ -367,8 +372,17 @@ pub fn render(
                 slot,
                 frame,
             )
-            left += l
-            right += r
+            if routed {
+                plan.tracks[slot].sample = (l, r)
+            } else {
+                left += l
+                right += r
+            }
+        }
+        if routed {
+            let (l, r) = process(mut plan.routing, plan.tracks)
+            left = l
+            right = r
         }
         if dsp.reverb_enabled(plan.mixer.reverb) {
             let (l, r) = dsp.apply_reverb(mut plan.mixer.reverb, left, right)

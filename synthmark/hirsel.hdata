@@ -1,0 +1,13 @@
+pkg_v1.Package(
+    name: "local/synthmark",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("synth.hirsel", "synth"), ("marks.hirsel", "marks"), ("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("sound", Path(package: "hirsel.ai/sound", major: 1, path: "../sound", authority: [])),
+    ],
+    tests: Some(Tests(sources: [("tests.hirsel", "tests")], root_limit: Some(134217728), grants: [Tasks], runs: [])),
+    program: Some(Program(grants: Some([Clock, Stdout]))),
+)

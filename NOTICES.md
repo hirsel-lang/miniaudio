@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-The packages `hirsel.ai/miniaudio` and `hirsel.ai/sound` are licensed under the MIT License; see [LICENSE](LICENSE).
+The packages `hirsel.ai/miniaudio` and `hirsel.ai/sound` use the MIT License in [LICENSE](LICENSE).
 
 ## MIT Media Lab KEMAR HRTF Dataset
 
@@ -17,3 +17,13 @@ No third-party audio library source code is vendored in this repository. Native 
 
 - **Linux (`x86_64-unknown-linux-gnu`):** `c/pipewire.inc` builds against host PipeWire / SPA headers and dynamically links `libpipewire-0.3` (PipeWire is distributed under the MIT License).
 - **macOS (`aarch64-apple-darwin`):** `c/coreaudio.inc` builds against the macOS SDK and dynamically links the system `CoreAudio` and `AudioToolbox` frameworks.
+
+## SynthMark
+
+The [benchmark](synthmark/README.md) adapts Google SynthMark at
+[9f41b3fa054a54fc3fcc1343f3edbc552d01f7b7](https://github.com/google/synthmark/tree/9f41b3fa054a54fc3fcc1343f3edbc552d01f7b7).
+Copyright (C) 2016, 2018 The Android Open Source Project.
+The port of the synth, virtual audio sink, timing and score calculations in
+`synthmark/` is under the [Apache License 2.0](synthmark/LICENSE.apache-2.0).
+The C++ observer builds separately against the checkout supplied to the
+comparison script. Neither library depends on it.

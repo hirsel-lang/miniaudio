@@ -1,0 +1,119 @@
+@test
+fn law_graph_worker_publication(tasks: Tasks) -> Result[(), sound.Error] waits {
+    let format = sound.Format(rate: 48000, channels: 1)
+    let request = sound.Build(
+        publication: sound.Publication(epoch: 1, generation: 2, first: 12),
+        mixer: sound.create_mixer(1)?,
+        inputs: [sound.Input(format: format, source: Stream, spatial: false)],
+        max_events: 1,
+        max_windows: 1,
+        nodes: [Tap(0), Processing(input: 0, frames: 4)],
+        output: 1,
+        bounds: sound.GraphBounds(scratch_pairs: 1, delay_pairs: 4),
+    )
+    let work = task.spawn(tasks, bytes 4194304, take request, sound.build)
+    let mut previous = sound.prepare(
+        sound.Publication(epoch: 1, generation: 1, first: 0),
+        sound.create_mixer(1)?,
+        [sound.Input(format: format, source: Stream, spatial: false)],
+        1,
+        1,
+    )?
+    let mut pcm = marks.buffer(12)
+    let _ = sound.render(
+        mut previous,
+        sound.Frames(epoch: 1, first: 0, count: 12),
+        [],
+        [],
+        mut pcm,
+        0,
+    )?
+    let candidate = result.unwrap(task.join(take work))?
+    let (active, old, ok) = sound.publish(take previous, take candidate)
+    assert(ok && sound.cursor(active) == 12 && sound.graph_cost(active).latency == 4)
+    let done = task.spawn(tasks, bytes 4194304, take old, sound.retire)
+    result.unwrap(task.join(take done))
+    Ok(())
+}
+
+@test
+fn law_mark_scores() {
+    let mut s = marks.initial()
+    assert(marks.load(LatencyMark, 4, s) == 8 && marks.load(JitterMark, 5, s) == 16)
+    assert(marks.load(Tape, 10, s) == 8 && marks.load(UtilizationMark, 5, s) == 8)
+    marks.adapt(mut s, 0.25)
+    assert(!s.stable && s.voices == 16)
+    marks.adapt(mut s, 0.5)
+    assert(s.stable && s.accepted == 1)
+    for _ in 0u64 .. 3u64 {
+        marks.adapt(mut s, 0.5)
+    }
+    assert(float.eq(option.unwrap(marks.voice_score(s)), 16.0))
+    marks.adapt(mut s, 0.001)
+    assert(s.voices == 1024 && s.accepted == 4)
+    assert(float.eq(marks.duty(130, 30, 20, 420), 0.25))
+    let mut sink = marks.sink()
+    assert(marks.latency(sink) == 240)
+    let _ = marks.write(mut sink, 0, 3 * marks.PERIOD)
+    assert(sink.skipped == 1 && !sink.valid)
+    for i in 1u64 .. 6u64 {
+        assert(marks.write(mut sink, i, (i + 2) * marks.PERIOD) == 0)
+    }
+    assert(sink.valid && sink.max_empty == 480)
+    let _ = marks.write(mut sink, 6, 9 * marks.PERIOD + 1)
+    assert(sink.underruns == 1 && marks.latency(sink) == 960)
+    assert(marks.bin(99999) == 0 && marks.bin(100000) == 1 && marks.bin(200000000) == 999)
+}
+
+fn segments(blocks: List[u64]) -> Bytes {
+    let mut synth_state = synth.create()
+    let mut pcm = marks.buffer(960)
+    let mut out: Bytes = list.new()
+    let mut at = 0u64
+    let mut k = 0u64
+    while at < 2112 {
+        if at == 0 {
+            synth.notes(mut synth_state, 8)
+        }
+        let count = order.min(2112 - at, blocks[k % list.len(blocks)])
+        let r = bound bytes 0 {
+            synth.render(mut synth_state, mut pcm, count)
+        }
+        result.unwrap(r)
+        for i in 0u64 .. count * 8 {
+            list.push(mut out, pcm[i])
+        }
+        at += count
+        k += 1
+    }
+    take out
+}
+
+@test
+fn law_synthmark_pcm_and_partitions() -> Result[(), sound.Error] {
+    let golden = segments([960])
+    for n in [128u64, 240u64, 256u64] {
+        assert(segments([n]) == golden)
+    }
+    assert(segments([1, 7, 9, 127, 13, 513]) == golden)
+    assert(list.word_le(golden, 8 * 8) == 941191500u32)
+    assert(list.word_le(golden, 127 * 8 + 4) == 3162501205u32)
+    assert(list.word_le(golden, 960 * 8) == 3186984311u32)
+    assert(list.word_le(golden, 2111 * 8 + 4) == 1039106633u32)
+    let mut engine = marks.engine()?
+    let mut pcm = marks.buffer(marks.BURST)
+    let mut at = 0u64
+    while at < 2112 {
+        let n = order.min(2112 - at, marks.BURST)
+        let r = bound bytes 0 {
+            marks.edge(mut engine, at / marks.BURST, 8)
+            marks.render(mut engine, mut pcm, n)
+        }
+        assert(result.unwrap(r)? == n)
+        for i in 0u64 .. n * 8 {
+            assert(pcm[i] == golden[at * 8 + i])
+        }
+        at += n
+    }
+    Ok(())
+}

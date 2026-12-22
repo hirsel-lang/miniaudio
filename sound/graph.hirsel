@@ -1,0 +1,358 @@
+pub type Node =
+    Tap(u64)
+    | Scale(input: u64, gain: f32)
+    | Parallel(a: u64, b: u64)
+    | Bus(a: u64, b: u64)
+    | Processing(input: u64, frames: u64)
+    | Acoustic(input: u64, frames: u64)
+    | Feedback(input: u64, frames: u64)
+
+pub type GraphBounds {
+    scratch_pairs: u64,
+    delay_pairs: u64
+}
+
+pub type GraphCost {
+    scratch_pairs: u64,
+    delay_pairs: u64,
+    latency: u64
+}
+
+type Op {
+    node: Node,
+    a: u64,
+    b: u64,
+    dst: u64,
+    start: u64,
+    end: u64,
+    cursor: u64,
+    delay_a: bool,
+}
+
+type Routing: send {
+    ops: List[Op],
+    scratch: List[(f32, f32)],
+    delays: List[(f32, f32)],
+    feedback: List[u64],
+    out: u64,
+    latency: u64,
+}
+
+fn direct() -> Routing {
+    Routing(
+        ops: list.new(),
+        scratch: list.new(),
+        delays: list.new(),
+        feedback: list.new(),
+        out: 0,
+        latency: 0,
+    )
+}
+
+pub fn graph_cost(p: Plan) -> GraphCost noalloc {
+    GraphCost(
+        scratch_pairs: list.len(p.routing.scratch),
+        delay_pairs: list.len(p.routing.delays),
+        latency: p.routing.latency,
+    )
+}
+
+fn edges(node: Node, none: u64) -> (u64, u64) noalloc {
+    match node {
+        Tap(_) => (none, none),
+        Scale(input: i, gain: _) => (i, i),
+        Processing(input: i, frames: _) => (i, i),
+        Acoustic(input: i, frames: _) => (i, i),
+        Feedback(input: i, frames: _) => (i, i),
+        Parallel(a: a, b: b) => (a, b),
+        Bus(a: a, b: b) => (a, b),
+    }
+}
+
+fn history(node: Node) -> bool noalloc {
+    match node {
+        Feedback(input: _, frames: _) => true,
+        _ => false
+    }
+}
+
+fn schedule(nodes: List[Node], out: u64, tracks: u64) -> Result[List[u64], Error] {
+    let n = list.len(nodes)
+    let mut needed: List[bool] = list.new()
+    list.fill(mut needed, n, false)
+    needed[out] = true
+    let mut work: List[u64] = [out]
+    let mut visited = 0u64
+    while list.len(work) > 0 {
+        let i = option.unwrap(list.pop(mut work))
+        visited += 1
+        match nodes[i] {
+            Tap(slot) => {
+                if slot >= tracks {
+                    return Error(BadArg)
+                }
+            },
+            Scale(input: _, gain: gain) => {
+                if float.to_bits32(float.abs(gain)) >= 0x7f800000u32 {
+                    return Error(BadArg)
+                }
+            },
+            Feedback(input: _, frames: f) => {
+                if f == 0 {
+                    return Error(BadArg)
+                }
+            },
+            _ => {},
+        }
+        let (a, b) = edges(nodes[i], i)
+        for src in [a, b] {
+            if src >= n {
+                return Error(BadArg)
+            }
+            if !needed[src] {
+                needed[src] = true
+                list.push(mut work, src)
+            }
+        }
+    }
+    if visited != n {
+        return Error(BadArg)
+    }
+    let mut order: List[u64] = list.with_capacity(n)
+    while list.len(order) < n {
+        let before = list.len(order)
+        for i in 0u64 .. n {
+            if needed[i] {
+                let (a, b) = edges(nodes[i], i)
+                let root = match nodes[i] {
+                    Tap(_) => true,
+                    _ => history(nodes[i])
+                }
+                if root || (!needed[a] && !needed[b]) {
+                    list.push(mut order, i)
+                    needed[i] = false
+                }
+            }
+        }
+        if list.len(order) == before {
+            return Error(BadArg)
+        }
+    }
+    Ok(take order)
+}
+
+fn slots(
+    nodes: List[Node],
+    sequence: List[u64],
+    out: u64,
+    limit: u64,
+) -> Result[(List[u64], u64), Error] {
+    let n = list.len(nodes)
+    let mut last: List[u64] = list.new()
+    list.fill(mut last, n, 0)
+    last[out] = n
+    for k in 0u64 .. n {
+        let i = sequence[k]
+        let (a, b) = edges(nodes[i], i)
+        let until = if history(nodes[i]) {
+            n
+        } else {
+            k
+        }
+        last[a] = order.max(last[a], until)
+        last[b] = order.max(last[b], until)
+    }
+    let mut expires: List[u64] = list.new()
+    let mut assigned: List[u64] = list.new()
+    list.fill(mut assigned, n, 0)
+    for k in 0u64 .. n {
+        let i = sequence[k]
+        let mut j = 0u64
+        while j < list.len(expires) && expires[j] > k {
+            j += 1
+        }
+        if j >= limit {
+            return Error(OutOfRange)
+        }
+        if j == list.len(expires) {
+            list.push(mut expires, 0)
+        }
+        expires[j] = last[i]
+        assigned[i] = j
+    }
+    Ok((take assigned, list.len(expires)))
+}
+
+/// Bind a fresh plan to one stereo output. Node numbers are indices in nodes.
+pub fn route(
+    take plan: Plan,
+    nodes: List[Node],
+    out: u64,
+    bounds: GraphBounds,
+) -> Result[Plan, Error] {
+    let n = list.len(nodes)
+    if n > 1024
+        || out >= n
+        || plan.cursor != plan.publication.first
+        || list.len(plan.routing.ops) != 0 {
+        return Error(BadArg)
+    }
+    let schedule_order = schedule(nodes, out, list.len(plan.tracks))?
+    let (assigned, count) = slots(nodes, schedule_order, out, bounds.scratch_pairs)?
+    let mut latency: List[u64] = list.new()
+    list.fill(mut latency, n, 0)
+    let mut graph = direct()
+    graph.out = assigned[out]
+    let mut total = 0u64
+    for i in schedule_order {
+        let node = nodes[i]
+        let (a, b) = edges(node, i)
+        let mut delay_a = true
+        let mut frames = 0u64
+        let mut path = latency[a]
+        match node {
+            Tap(_) => {},
+            Scale(input: _, gain: _) => {},
+            Parallel(a: _, b: _) => {
+                path = order.max(latency[a], latency[b])
+                delay_a = latency[a] < latency[b]
+                frames = path - order.min(latency[a], latency[b])
+            },
+            Bus(a: _, b: _) => {
+                path = 0
+            },
+            Processing(input: _, frames: f) => {
+                frames = f
+            },
+            Acoustic(input: _, frames: f) => {
+                frames = f
+            },
+            Feedback(input: _, frames: f) => {
+                list.push(mut graph.feedback, list.len(graph.ops))
+                frames = f
+                path = 0
+            },
+        }
+        if !fits(total, frames, order.min(bounds.delay_pairs, 16777216)) {
+            return Error(OutOfRange)
+        }
+        latency[i] = match node {
+            Processing(input: _, frames: _) => path + frames,
+            _ => path,
+        }
+        list.push(
+            mut graph.ops,
+            Op(
+                node: node,
+                a: assigned[a],
+                b: assigned[b],
+                dst: assigned[i],
+                start: total,
+                end: total + frames,
+                cursor: total,
+                delay_a: delay_a,
+            ),
+        )
+        total += frames
+    }
+    graph.latency = latency[out]
+    list.fill(mut graph.scratch, count, (0.0f32, 0.0f32))
+    list.fill(mut graph.delays, total, (0.0f32, 0.0f32))
+    Ok(take plan with { routing: take graph })
+}
+
+fn store_sample(mut op: Op, mut delays: List[(f32, f32)], sample: (f32, f32)) noalloc {
+    delays[op.cursor] = sample
+    op.cursor += 1
+    if op.cursor == op.end {
+        op.cursor = op.start
+    }
+}
+
+fn delayed(mut op: Op, mut delays: List[(f32, f32)], sample: (f32, f32)) -> (f32, f32) noalloc {
+    if op.end == op.start {
+        return sample
+    }
+    let prior = delays[op.cursor]
+    store_sample(mut op, mut delays, sample)
+    prior
+}
+
+fn run_op(
+    mut op: Op,
+    scratch: List[(f32, f32)],
+    mut delays: List[(f32, f32)],
+    tracks: List[Track],
+) -> (f32, f32) noalloc {
+    let node = op.node
+    match node {
+        Tap(i) => tracks[i].sample,
+        Scale(input: _, gain: gain) => {
+            let (l, r) = scratch[op.a]
+            (l * gain, r * gain)
+        },
+        Feedback(input: _, frames: _) => delays[op.cursor],
+        Processing(input: _, frames: _) => {
+            let x = scratch[op.a]
+            delayed(mut op, mut delays, x)
+        },
+        Acoustic(input: _, frames: _) => {
+            let x = scratch[op.a]
+            delayed(mut op, mut delays, x)
+        },
+        _ => {
+            let mut a = scratch[op.a]
+            let mut b = scratch[op.b]
+            if op.delay_a {
+                a = delayed(mut op, mut delays, a)
+            } else {
+                b = delayed(mut op, mut delays, b)
+            }
+            let (l, r) = a
+            let (x, y) = b
+            (l + x, r + y)
+        },
+    }
+}
+
+fn process(mut graph: Routing, tracks: List[Track]) -> (f32, f32) noalloc {
+    for k in 0u64 .. list.len(graph.ops) {
+        let dst = graph.ops[k].dst
+        let sample = run_op(mut graph.ops[k], graph.scratch, mut graph.delays, tracks)
+        graph.scratch[dst] = sample
+    }
+    // A history write must see this sample's final input, even on a back edge.
+    for k in graph.feedback {
+        let x = graph.scratch[graph.ops[k].a]
+        store_sample(mut graph.ops[k], mut graph.delays, x)
+    }
+    graph.scratch[graph.out]
+}
+
+pub type Build: send {
+    publication: Publication,
+    mixer: Mixer,
+    inputs: List[Input],
+    max_events: u64,
+    max_windows: u64,
+    nodes: List[Node],
+    output: u64,
+    bounds: GraphBounds,
+}
+
+/// Worker entry points for task.spawn. Only publish runs on the producer.
+pub fn build(take request: Build) -> Result[Plan, Error] {
+    let Build(
+        publication: stamp,
+        mixer: take mixer,
+        inputs: take inputs,
+        max_events: events,
+        max_windows: windows,
+        nodes: take nodes,
+        output: out,
+        bounds: bounds,
+    ) = take request
+    route(prepare(stamp, take mixer, take inputs, events, windows)?, nodes, out, bounds)
+}
+
+pub fn retire(take plan: Plan) {}

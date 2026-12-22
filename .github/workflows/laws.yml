@@ -24,8 +24,10 @@ jobs:
       paths: |-
         .
         sound
+        synthmark
       tests: |-
         sound
+        synthmark --grant Tasks
         . --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       required: |-
@@ -49,9 +51,16 @@ jobs:
         hirsel.ai/sound@1/tests/law_range_partition_and_zero_alloc
         hirsel.ai/sound@1/tests/law_reverb_retains_history_across_blocks
         hirsel.ai/sound@1/tests/law_spatializer_right_channel_oracle
+        hirsel.ai/sound@1/tests/law_graph_impulse_alignment_and_feedback
+        hirsel.ai/sound@1/tests/law_graph_preflight
+        local/synthmark@1/tests/law_graph_worker_publication
+        local/synthmark@1/tests/law_mark_scores
+        local/synthmark@1/tests/law_synthmark_pcm_and_partitions
       checks: |
         hirsel fmt --check --signatures .
         hirsel fmt --check --signatures sound
+        hirsel fmt --check --signatures synthmark
+        hirsel build synthmark --release --frozen -o synthmark.app
         hirsel pack sound --frozen -o sound.hpkg
         hirsel pack . --frozen -o miniaudio.hpkg
 

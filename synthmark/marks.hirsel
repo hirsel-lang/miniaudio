@@ -1,0 +1,193 @@
+// Adapted from Google SynthMark source/tools, Copyright (C) 2016, 2018 The Android Open Source Project.
+// Apache-2.0, see LICENSE.apache-2.0. Hirsel port for a 48 kHz virtual sink and the sound graph.
+pub type Mode: key = VoiceMark | LatencyMark | JitterMark | UtilizationMark | Tape
+
+pub const BURST: u64 = 240
+
+pub const PERIOD: u64 = 5000000
+
+pub const BURSTS: u64 = 1200
+
+pub const TARGET: f64 = 0.5
+
+pub const BUFFER: u64 = 2
+
+pub type State {
+    voices: u64,
+    stable: bool,
+    accepted: u64,
+    sum: f64,
+}
+
+pub fn initial() -> State noalloc {
+    State(voices: 8, stable: false, accepted: 0, sum: 0.0)
+}
+
+pub fn adapt(mut state: State, duty: f64) noalloc {
+    let count: f64 = float.from_int(state.voices)
+    let estimate = TARGET * count / duty
+    let rounded = std.float.min(1024.0, float.floor(estimate + 0.5))
+    let voices = match (float.to_int(rounded) : Result[u64, FloatError]) {
+        Ok(v) => v,
+        Error(_) => fail("invalid duty"),
+    }
+    if float.ge(duty, TARGET * 0.5) && float.le(duty, 1.0 - (1.0 - TARGET) * 0.5) {
+        if voices <= state.voices {
+            state.stable = true
+        }
+        if state.stable {
+            state.sum += estimate
+            state.accepted += 1
+        }
+    }
+    state.voices = voices
+}
+
+pub fn load(mode: Mode, beat: u64, state: State) -> u64 noalloc {
+    if mode == VoiceMark {
+        state.voices
+    } else if mode == UtilizationMark || beat % 10 < 5 {
+        8
+    } else {
+        16
+    }
+}
+
+pub opaque type Engine {
+    plan: sound.Plan,
+    windows: List[sound.Ready],
+    start: List[sound.Event],
+    none: List[sound.Event],
+    synth: synth.Synth,
+}
+
+pub fn buffer(frames: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(frames * 8)
+    list.fill(mut b, frames * 8, 0)
+    take b
+}
+
+pub fn engine() -> Result[Engine, sound.Error] {
+    let format = sound.Format(rate: 48000, channels: 2)
+    let plan = sound.prepare(
+        sound.Publication(epoch: 1, generation: 1, first: 0),
+        sound.create_mixer(1)?,
+        [sound.Input(format: format, source: Stream, spatial: false)],
+        1,
+        1,
+    )?
+    let graph = sound.route(
+        take plan,
+        [Tap(0), Scale(input: 0, gain: 1.0)],
+        1,
+        sound.GraphBounds(scratch_pairs: 1, delay_pairs: 0),
+    )?
+    Ok(Engine(
+        plan: take graph,
+        synth: synth.create(),
+        none: list.new(),
+        start: [sound.Event(epoch: 1, frame: 0, slot: 0, action: Start)],
+        windows: [
+            sound.Ready(
+                slot: 0,
+                format: format,
+                offset: 0,
+                pcm: buffer(BURST),
+                span: sound.Frames(epoch: 1, first: 0, count: BURST),
+            ),
+        ],
+    ))
+}
+
+pub fn edge(mut e: Engine, burst: u64, voices: u64) noalloc {
+    if burst % 100 == 0 {
+        synth.notes(mut e.synth, voices)
+    }
+    if burst % 100 == 40 {
+        synth.off(mut e.synth)
+    }
+}
+
+pub fn render(mut e: Engine, mut dst: Bytes, frames: u64) -> Result[u64, sound.Error] noalloc {
+    if frames == 0 || frames > BURST || list.len(dst) < frames * 8 {
+        return Error(BadArg)
+    }
+    let first = sound.cursor(e.plan)
+    let span = sound.Frames(epoch: 1, first: first, count: frames)
+    e.windows[0].span = span
+    synth.render(mut e.synth, mut e.windows[0].pcm, frames)
+    if first == 0 {
+        sound.render(mut e.plan, span, e.start, e.windows, mut dst, 0)
+    } else {
+        sound.render(mut e.plan, span, e.none, e.windows, mut dst, 0)
+    }
+}
+
+pub type Sink {
+    good: u64,
+    valid: bool,
+    underruns: u64,
+    skipped: u64,
+    max_empty: u64
+}
+
+pub fn sink() -> Sink noalloc {
+    Sink(good: 0, valid: false, underruns: 0, skipped: 0, max_empty: 0)
+}
+
+/// The virtual hardware consumes complete bursts, starting primed. Return the next write time.
+pub fn write(mut s: Sink, burst: u64, elapsed: u64) -> u64 noalloc {
+    let reads = elapsed / PERIOD
+        + if elapsed % PERIOD == 0 {
+            0u64
+        } else {
+            1u64
+        }
+    let empty = int.saturating_sub(reads, burst)
+    if empty > BUFFER {
+        if s.valid {
+            s.underruns += 1
+        } else {
+            s.skipped += 1
+        }
+        s.good = 0
+    } else {
+        s.good += 1
+        if s.good > 4 {
+            s.valid = true
+        }
+    }
+    if s.valid {
+        s.max_empty = order.max(s.max_empty, empty * BURST)
+    }
+    if empty < 1 {
+        reads * PERIOD
+    } else {
+        0
+    }
+}
+
+pub fn latency(s: Sink) -> u64 noalloc {
+    ((order.max(1u64, s.max_empty) + BURST - 1) / BURST) * BURST
+}
+
+pub fn duty(active: u64, last: u64, first_entry: u64, last_entry: u64) -> f64 noalloc {
+    if last_entry <= first_entry {
+        return 0.0
+    }
+    let busy: f64 = float.from_int(active - last)
+    let elapsed: f64 = float.from_int(last_entry - first_entry)
+    busy / elapsed
+}
+
+pub fn bin(ns: u64) -> u64 noalloc {
+    order.min(999u64, ns / 100000)
+}
+
+pub fn voice_score(state: State) -> Option[f64] noalloc {
+    if state.accepted < 4 {
+        return None
+    }
+    let n: f64 = float.from_int(state.accepted)
+    Some(state.sum / n)
+}

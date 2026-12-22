@@ -10,12 +10,13 @@ pkg_v1.Package(
     sources: [
         ("sound.hirsel", "sound"),
         ("timeline.hirsel", "sound"),
+        ("graph.hirsel", "sound"),
         ("dsp.hirsel", "dsp"),
         ("kemar.hirsel", "kemar"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
-        sources: [("tests.hirsel", "tests"), ("timeline_tests.hirsel", "tests")],
+        sources: [("tests.hirsel", "tests"), ("timeline_tests.hirsel", "tests"), ("graph_tests.hirsel", "tests")],
         root_limit: Some(134217728),
         grants: [],
         runs: [],

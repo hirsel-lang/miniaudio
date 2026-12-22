@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["sound"],
+    members: ["sound", "synthmark"],
     root_package: Some(Package(
         name: "hirsel.ai/miniaudio",
         version: "1.2.0",

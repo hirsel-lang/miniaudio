@@ -1,0 +1,176 @@
+// Adapted from Google SynthMark timing and virtual sink, Copyright (C) 2016, 2018 The Android Open Source Project.
+// Apache-2.0, see LICENSE.apache-2.0. Hirsel driver with a separate binary tape mode.
+fn tape(out: Stdout) waits {
+    let mut engine = result.unwrap(marks.engine())
+    let mut pcm = marks.buffer(marks.BURST)
+    let mut header = marks.buffer(1)
+    for i in 0u64 .. marks.BURSTS {
+        let voices = marks.load(Tape, i / 100, marks.initial())
+        marks.edge(mut engine, i, voices)
+        let n = result.unwrap(marks.render(mut engine, mut pcm, marks.BURST))
+        assert(n == marks.BURST)
+        list.set_word_le(mut header, 0, (int.narrow(voices) : u32))
+        list.set_word_le(
+            mut header,
+            4,
+            if i % 100 < 40 {
+                1u32
+            } else {
+                0u32
+            },
+        )
+        result.unwrap(stdout.write_bytes(out, header))
+        result.unwrap(stdout.write_bytes(out, pcm))
+    }
+}
+
+fn number(x: f64) -> String {
+    let mut s = string.from("")
+    std.float.push_f64(mut s, x)
+    take s
+}
+
+fn measure(mode: marks.Mode, clk: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let mut e = result.unwrap(marks.engine())
+    let mut state = marks.initial()
+    let mut pcm = marks.buffer(marks.BURST)
+    let mut sink = marks.sink()
+    let mut origin = 0u64
+    let mut base = 0u64
+    let mut last = 0u64
+    let mut prev = 0u64
+    let mut active = 0u64
+    let mut busy = 0u64
+    let mut last_entry = 0u64
+    let mut histogram: List[u64] = list.new()
+    list.fill(mut histogram, 3000, 0)
+    let mut schedule: List[u64] = list.new()
+    list.fill(mut schedule, marks.BURSTS / 100, 0)
+    for i in 0u64 .. marks.BURSTS {
+        if i % 100 == 0 {
+            if mode == VoiceMark && i > 0 {
+                let fraction = marks.duty(active, last, base, last_entry)
+                if !float.gt(fraction, 0.0) {
+                    return Error(Exit(status: 1u8))
+                }
+                marks.adapt(mut state, fraction)
+                if state.voices == 0 {
+                    return Error(Exit(status: 1u8))
+                }
+            }
+            schedule[i / 100] = marks.load(mode, i / 100, state)
+            active = 0
+        }
+        marks.edge(mut e, i, schedule[i / 100])
+        let entry = host.mono_ns(clk)
+        let n = result.unwrap(marks.render(mut e, mut pcm, marks.BURST))
+        let end = host.mono_ns(clk)
+        assert(n == marks.BURST)
+        if i % 100 == 0 {
+            base = entry
+        }
+        last_entry = entry
+        last = end - entry
+        active += last
+        busy += last
+        if i == 0 {
+            origin = host.mono_ns(clk)
+        }
+        if i > 0 && mode == JitterMark {
+            let ideal = origin + (i - 1) * marks.PERIOD
+            let wake = marks.bin(int.saturating_sub(entry, order.max(prev, ideal)))
+            histogram[wake] += 1
+            histogram[1000 + marks.bin(last)] += 1
+            histogram[2000 + marks.bin(int.saturating_sub(end, ideal))] += 1
+        }
+        prev = end
+        let sleep = marks.write(mut sink, i, host.mono_ns(clk) - origin)
+        if sleep > 0 {
+            host.sleep_until(clk, origin + sleep)
+        }
+    }
+    let mut report = string.from("rate=48000 burst=240 buffer=2 seconds=6 target=0.5 voices=")
+    for count in schedule {
+        string.push(mut report, " \(count)")
+    }
+    string.push(
+        mut report, "\nbursts=\(marks.BURSTS) render_ns=\(busy) underruns=\(sink.underruns) skipped=\(sink.skipped) max_empty=\(sink.max_empty)\n",
+    )
+    if !sink.valid {
+        return Error(Exit(status: 1u8))
+    }
+    match mode {
+        VoiceMark => {
+            if let Some(score) = marks.voice_score(state) {
+                string.push(
+                    mut report, "VoiceMark_50 = \(number(score))\nnormalized.voices.100 = \(number(score / marks.TARGET))\naccepted=\(state.accepted)\n",
+                )
+            } else {
+                result
+                    .unwrap(stdout.write_line(
+                    out, "insufficient VoiceMark measurements \(state.accepted)",
+                ))
+                return Error(Exit(status: 1u8))
+            }
+        },
+        UtilizationMark => {
+            let u = marks.duty(active, last, base, last_entry)
+            if !float.gt(u, 0.0) {
+                return Error(Exit(status: 1u8))
+            }
+            string.push(
+                mut report, "UtilizationMark = \(number(u))\nnormalized.voices.100 = \(number(8.0 / u))\n",
+            )
+        },
+        LatencyMark => {
+            let frames = marks.latency(sink)
+            if frames / marks.BURST >= 99999 {
+                return Error(Exit(status: 1u8))
+            }
+            let f: f64 = float.from_int(frames)
+            string.push(
+                mut report, "audio.latency.frames = \(frames)\naudio.latency.msec = \(number(f / 48.0))\n",
+            )
+        },
+        JitterMark => {
+            string.push(
+                mut report, "JitterMark = \(sink.max_empty)\nbin_100us wake render delivery\n",
+            )
+            for i in 0u64 .. 1000u64 {
+                let w = histogram[i]
+                let r = histogram[1000 + i]
+                let d = histogram[2000 + i]
+                if w + r + d > 0 {
+                    string.push(mut report, "\(i) \(w) \(r) \(d)\n")
+                }
+            }
+        },
+        Tape => fail("unexpected benchmark mode"),
+    }
+    result.unwrap(stdout.write(out, report))
+    Ok(())
+}
+
+pub fn main(argv: Args, clk: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if args.len(argv) != 1 {
+        return Error(Exit(status: 2u8))
+    }
+    match args.get(argv, 0) {
+        Some("voice") => measure(VoiceMark, clk, out),
+        Some("latency") => measure(LatencyMark, clk, out),
+        Some("jitter") => measure(JitterMark, clk, out),
+        Some("utilization") => measure(UtilizationMark, clk, out),
+        Some("tape") => {
+            tape(out)
+            Ok(())
+        },
+        _ => {
+            result
+                .unwrap(stdout.write_line(
+                out,
+                "expected voice, latency, jitter, utilization or tape",
+            ))
+            Error(Exit(status: 2u8))
+        },
+    }
+}
