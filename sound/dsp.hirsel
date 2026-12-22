@@ -52,14 +52,14 @@ pub fn silence(n: u64) -> List[f32] {
     samples
 }
 
-type Delay {
+type Delay: send {
     samples: List[f32],
     cursor: u64,
     feedback: f32,
     damped: f32,
 }
 
-pub opaque type Reverb {
+pub opaque type Reverb: send {
     left: List[Delay],
     right: List[Delay],
     send: f32,
@@ -141,7 +141,7 @@ pub fn apply_reverb(mut rev: Reverb, left: f32, right: f32) -> (f32, f32) noallo
 
 pub const TAPS: u64 = 128
 
-pub opaque type HrtfTable {
+pub opaque type HrtfTable: send {
     rows: FrozenBytes,
     angles: FrozenBytes,
     impulses: FrozenBytes,
@@ -214,7 +214,7 @@ pub fn tap(row: u64, sample: u64, swap: bool) -> (f32, f32) {
     tap_in(hrtf_table(), row, sample, swap)
 }
 
-pub opaque type Fir {
+pub opaque type Fir: send {
     history: List[f32],
     cursor: u64,
 }

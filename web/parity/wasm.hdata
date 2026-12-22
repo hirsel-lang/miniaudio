@@ -6,8 +6,8 @@ pkg_v1.Package(
     sources: [("tape.hirsel", "tape")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("miniaudio", Path(package: "hirsel.ai/miniaudio", major: 1, path: "..",
-            authority: [Foreign])),
+        ("sound", Path(package: "hirsel.ai/sound", major: 1, path: "..",
+            authority: [])),
     ],
     compute_state: Some("tape.Tape"),
     compute_exports: Some(["tape.init", "tape.block"]),

@@ -1,46 +1,47 @@
-pkg_v1.Package(
-    name: "hirsel.ai/miniaudio",
-    version: "1.2.0",
-    min_hirsel: "0.5.1",
-    description: Some(
-        "Replayable spatial audio DSP and KEMAR HRTF, with native 48 kHz playback and capture.",
-    ),
-    topics: Some(["audio", "dsp", "hrtf", "spatial-audio", "sound"]),
-    charge: ChargeV1,
-    sources: [
-        ("miniaudio.hirsel", "miniaudio"),
-        ("native.hirsel", "native"),
-        ("dsp.hirsel", "dsp"),
-        ("kemar.hirsel", "kemar"),
-    ],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
-    tests: Some(Tests(
-        sources: [("tests.hirsel", "tests")],
-        root_limit: Some(134217728),
-        grants: [Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio")],
-        runs: [],
-    )),
-    foreign: Some([
-        (
-            "native",
-            Native(
-                symbols: "hma_",
-                thread: Some(Any),
-                archives: [
-                    ArchiveFile(
-                        target: "x86_64-unknown-linux-gnu",
-                        file: "native/x86_64-unknown-linux-gnu/libhirsel_miniaudio.a",
-                        sha256: "abfd8c14fa995ee83423f52be7547fed1a811ef325aa389195c4e8183b74c631",
-                        system: Some(["pipewire-0.3"]),
-                    ),
-                    ArchiveFile(
-                        target: "aarch64-apple-darwin",
-                        file: "native/aarch64-apple-darwin/libhirsel_miniaudio.a",
-                        sha256: "167fdf7d2a77a376546efbcf370cbc3d58a34a0346496c15a6a671ac238a95b3",
-                        system: Some(["CoreAudio", "AudioToolbox", "CoreFoundation"]),
-                    ),
-                ],
-            ),
+pkg_v1.Workspace(
+    members: ["sound"],
+    root_package: Some(Package(
+        name: "hirsel.ai/miniaudio",
+        version: "1.2.0",
+        min_hirsel: "0.5.1",
+        description: Some(
+            "Native 48 kHz playback and capture on PipeWire, CoreAudio and null devices.",
         ),
-    ]),
+        topics: Some(["audio", "playback", "capture", "sound"]),
+        charge: ChargeV1,
+        sources: [
+            ("miniaudio.hirsel", "miniaudio"),
+            ("native.hirsel", "native"),
+        ],
+        dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        tests: Some(Tests(
+            sources: [("tests.hirsel", "tests")],
+            root_limit: Some(134217728),
+            grants: [Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio")],
+            runs: [],
+        )),
+        foreign: Some([
+            (
+                "native",
+                Native(
+                    symbols: "hma_",
+                    thread: Some(Any),
+                    archives: [
+                        ArchiveFile(
+                            target: "x86_64-unknown-linux-gnu",
+                            file: "native/x86_64-unknown-linux-gnu/libhirsel_miniaudio.a",
+                            sha256: "abfd8c14fa995ee83423f52be7547fed1a811ef325aa389195c4e8183b74c631",
+                            system: Some(["pipewire-0.3"]),
+                        ),
+                        ArchiveFile(
+                            target: "aarch64-apple-darwin",
+                            file: "native/aarch64-apple-darwin/libhirsel_miniaudio.a",
+                            sha256: "167fdf7d2a77a376546efbcf370cbc3d58a34a0346496c15a6a671ac238a95b3",
+                            system: Some(["CoreAudio", "AudioToolbox", "CoreFoundation"]),
+                        ),
+                    ],
+                ),
+            ),
+        ]),
+    )),
 )

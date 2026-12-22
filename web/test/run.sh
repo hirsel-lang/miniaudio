@@ -10,8 +10,10 @@ compiler=${HIRSEL:-hirsel}
 work=$(mktemp -d "${TMPDIR:-/tmp}/miniaudio-device.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 ws=$("$here/../parity/stage.sh" "$work/ws")
-"$compiler" lock "$ws" >/dev/null
+cd "$ws"
+"$compiler" lock . >/dev/null
 mkdir -p "$work/art" "$work/out"
-"$compiler" build "$ws/tape_wasm" --target wasm32-unknown-unknown -o "$work/art/tape.wasm"
-(cd "$work/out" && "$compiler" run "$ws/tape_native" --frozen)
+"$compiler" build tape_wasm --target wasm32-unknown-unknown -o "$work/art/tape.wasm"
+"$compiler" build tape_native --frozen -o "$work/tape"
+(cd "$work/out" && "$work/tape")
 node "$here/device.mjs" "$work/art/tape.wasm" "$work/out/tape.native"

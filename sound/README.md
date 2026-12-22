@@ -1,0 +1,135 @@
+# hirsel.ai/sound
+
+## Shared audio contract
+
+Use these value shapes across the audio packages. Only the producer needs to
+import sound (dependency name `sound`, module `sound`, authority `[]`).
+Times of arrival are monotonic nanoseconds on one machine. They are never
+sample positions. A frame contains all channels at one instant.
+
+```hirsel
+pub type Format { rate: u64, channels: u64 }
+pub type Frames { epoch: u64, first: u64, count: u64 }
+pub type Ready: cross { slot: u64, span: Frames, format: Format, offset: u64, pcm: Bytes }
+pub type Publication { epoch: u64, first: u64, generation: u64 }
+pub type Action = Start | Stop | Gain(target: f32, frames: u64) | Pan(target: f32, frames: u64)
+pub type Event { epoch: u64, frame: u64, slot: u64, action: Action }
+```
+
+All ranges are half open. Offsets and lengths are **frames**, including in
+caller-owned storage. PCM is interleaved little-endian IEEE f32. Sample
+`(i, c)` begins at byte `4 * ((offset + i) * format.channels + c)`.
+A ready window covers [first, first + count) in the output epoch. Supply
+windows ordered by slot then first frame, without overlap in a slot. Missing
+stream samples are zero. The same window may straddle many render calls.
+Each route or rate change starts a fresh epoch. Convert to the renderer's
+48 kHz rate before delivery. Inputs are mono or stereo, spatial inputs mono,
+output stereo. Provide finite samples and controls.
+
+### Playout and codec boundary
+
+Keep this interface on the playout side. A packet carries its own
+`arrival_ns: u64`. Playout supplies a preallocated destination and the exact
+writable range to a bounded decoder. It alone timestamps the resulting
+window and passes ready PCM to the producer. No packet, codec, arrival clock
+or network state enters sound.
+
+```hirsel
+type Destination { format: Format, offset: u64, capacity: u64 }
+type Decoder[S, E] {
+    decode: fn(mut S, Bytes, Destination, mut Bytes) -> Result[u64, E],
+    conceal: fn(mut S, Destination, mut Bytes) -> Result[u64, E],
+    recover: fn(mut S, Bytes, Destination, mut Bytes) -> Result[u64, E],
+    reset: fn(mut S) -> Result[(), E],
+    max_packet_bytes: u64,
+    max_frames: u64,
+    max_steps: u64,
+}
+```
+
+Each call writes only within the destination and returns frames written.
+Recover receives the following packet. Reset discards decoder history.
+Declare worst-case work per call for the stated bounds. The codec adapter
+and its error type belong to the playout caller.
+
+### Publication and ordering
+
+Prepare a complete plan off the render path. Transfer exclusive ownership
+at a block boundary matching `(epoch, first)`, in increasing generation
+order. Keep the displaced plan for retirement outside render. A new plan
+starts silent. An existing plan advances contiguously from its publication
+frame. To seek with history, replay from the publication or a matching
+saved state. Blocks can start at any frame and have any length that fits.
+Deliver just the events in that range in nondecreasing frame order.
+Ties execute in list order before the sample. Start retriggers from the
+beginning. Stop cuts source input, allowing DSP tails to ring. A zero-length
+ramp applies immediately. An N-frame ramp takes its first step on the event
+sample and reaches its target on sample N. Pan ranges from -1 to +1 and
+attenuates the opposite channel linearly. Center leaves both unchanged.
+
+## Rendering
+
+In a dependent package use `sound` as the qualified module name.
+For example, to start a mono clip at sample 127 of a 240-frame block,
+supply a nonempty mono buffer and at least 1,920 writable output bytes.
+
+```hirsel
+fn cue(take pcm: Bytes, mut dst: Bytes) -> Result[u64, sound.Error] {
+    let source = sound.Input(
+        format: sound.Format(rate: 48000, channels: 1),
+        source: Clip(pcm: take pcm, looping: false),
+        spatial: false,
+    )
+    let mut plan = sound.prepare(
+        sound.Publication(epoch: 1, first: 0, generation: 1),
+        sound.create_mixer(1)?, [take source], 1, 0,
+    )?
+    let events: List[sound.Event] = [
+        sound.Event(epoch: 1, frame: 127, slot: 0, action: Start),
+    ]
+    let ready: List[sound.Ready] = []
+    let frames = sound.Frames(epoch: 1, first: 0, count: 240)
+    sound.render(mut plan, frames, events, ready, mut dst, 0)
+}
+```
+
+For continuous output, keep the plan and prepare the lists outside the hot
+call. The final two preparation arguments bound events and ready windows
+per call. Provide one input per mixer slot (1 to 4,096). A clip plays once
+or wraps at its exact frame count. A `Stream` reads absolute frames while
+playing. Only `Start` enables playback. Set spatial slots active with
+`set_voice_flags` on a fresh mixer before preparation. Configure the
+listener, attenuation, occlusion and reverb there too. Preparation resolves
+KEMAR coefficients. A spatial voice keeps its filter history across stops
+and starts. The reverb sees the summed stereo mix. No limiter is applied.
+
+`render` returns the number of frames overwritten. `OutOfRange` means a
+capacity or render range overflow. `BadArg` covers malformed windows,
+formats, controls, order, epoch and cursor mismatches. Refusal leaves the
+plan and destination unchanged. Supply gain ≥ 0. Read `cursor(plan)` for the
+next frame. `publish` returns the active plan, the unused plan and an
+acceptance flag. Generation must increase even when epoch increases.
+A plan is `send` within one unit. Individual inputs and ready windows can
+also cross units. Transport and retirement belong outside the hot call.
+
+## Verification
+
+Run from the repository root.
+
+```sh
+hirsel check sound --frozen
+hirsel audit sound --frozen
+hirsel test sound --all --frozen --rerun
+web/parity/run.sh
+```
+
+`render` is checked `noalloc` (which excludes foreign calls) and has no
+`waits` effect. The package uses only the toolchain standard library with
+empty authority. The tests run without grants and exercise rendering under
+`bound bytes 0`. The partition law compares a single render with fixed
+128, 240, 256, 960 and irregular blocks. The browser check compares the
+lower-level spatial mixer with its native build. Neither measures deadlines.
+
+The HRTF data are from Bill Gardner and Keith Martin, MIT Media Lab,
+*HRTF Measurements of a KEMAR Dummy-Head Microphone*, May 1994.
+See [notices](../NOTICES.md) and [terms](../vendor/kemar/LICENSE).

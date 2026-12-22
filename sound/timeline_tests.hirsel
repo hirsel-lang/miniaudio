@@ -1,0 +1,271 @@
+fn format(channels: u64) -> sound.Format {
+    sound.Format(rate: 48000, channels: channels)
+}
+
+fn span(first: u64, count: u64) -> sound.Frames {
+    sound.Frames(epoch: 7, first: first, count: count)
+}
+
+fn event(frame: u64, slot: u64, action: sound.Action) -> sound.Event {
+    sound.Event(epoch: 7, frame: frame, slot: slot, action: action)
+}
+
+fn clip(pcm: List[f32], looping: bool, spatial: bool) -> sound.Input {
+    sound.Input(
+        format: format(1),
+        source: Clip(pcm: pack_f32_le(pcm), looping: looping),
+        spatial: spatial,
+    )
+}
+
+fn window(first: u64, pcm: List[f32]) -> sound.Ready {
+    sound.Ready(
+        slot: 1,
+        span: span(first, list.len(pcm) / 2 - 1),
+        format: format(2),
+        offset: 1,
+        pcm: pack_f32_le(pcm),
+    )
+}
+
+fn timeline(blocks: List[u64]) -> Result[Bytes, sound.Error] {
+    let mut m = sound.create_mixer(3)?
+    sound.set_voice_flags(mut m, 2, true, true, 1.0)?
+    let _ = sound.set_voice_occlusion(mut m, 2, 0.6)?
+    sound.set_reverb(mut m, 0.45, 0.8)?
+    let mut plan = sound.prepare(
+        sound.Publication(epoch: 7, first: 0, generation: 1),
+        take m,
+        [
+            clip([1.0f32, 0.5f32, -1.0f32], true, false),
+            sound.Input(format: format(2), source: Stream, spatial: false),
+            clip([1.0f32], false, true),
+        ],
+        16,
+        3,
+    )?
+    let tape = [
+        event(127, 0, Start),
+        event(128, 0, Gain(target: 0.0, frames: 4)),
+        event(128, 0, Pan(target: 1.0, frames: 4)),
+        event(135, 0, Stop),
+        event(238, 1, Start),
+        event(255, 0, Start),
+        event(255, 0, Gain(target: 1.0, frames: 0)),
+        event(256, 0, Pan(target: -1.0, frames: 700)),
+        event(959, 0, Gain(target: 0.125, frames: 7)),
+        event(960, 0, Stop),
+        event(961, 2, Start),
+    ]
+    let windows: List[
+        sound.Ready,
+    ] = [
+        window(239, [8.0f32, 9.0f32, 0.25f32, 0.75f32, 0.5f32, -0.5f32]),
+        window(242, [8.0f32, 9.0f32, -0.25f32, 1.0f32]),
+    ]
+    let total = 3501u64
+    let mut out = zero_bytes((total + 2) * 8)
+    list.set_word_le(mut out, 0, 77u64)
+    list.set_word_le(mut out, (total + 1) * 8, 99u64)
+    let mut index = 0u64
+    let mut first = 0u64
+    while first < total {
+        let n = blocks[index % list.len(blocks)]
+        let count = if n > total - first {
+            total - first
+        } else {
+            n
+        }
+        let mut events: List[sound.Event] = list.new()
+        for e in tape {
+            if e.frame >= first && e.frame < first + count {
+                list.push(mut events, e)
+            }
+        }
+        let receipt = bound bytes 0 {
+            result
+                .unwrap(sound.render(
+                mut plan,
+                span(first, count),
+                events,
+                windows,
+                mut out,
+                first + 1,
+            ))
+        }
+        assert(result.unwrap(receipt) == count)
+        first += count
+        index += 1
+        assert(sound.cursor(plan) == first)
+    }
+    assert(list.word_le(out, 0) == 77u64)
+    assert(list.word_le(out, (total + 1) * 8) == 99u64)
+    Ok(take out)
+}
+
+fn check_pair(out: Bytes, frame: u64, l: f32, r: f32) {
+    assert(float.eq(read_f32_le(out, (frame + 1) * 2), l))
+    assert(float.eq(read_f32_le(out, (frame + 1) * 2 + 1), r))
+}
+
+@test
+fn law_range_partition_and_zero_alloc() -> Result[(), sound.Error] {
+    let reference = timeline([3501])?
+    check_pair(reference, 126, 0.0, 0.0)
+    check_pair(reference, 127, 1.0, 1.0)
+    check_pair(reference, 128, 0.28125, 0.375)
+    check_pair(reference, 129, -0.25, -0.5)
+    check_pair(reference, 130, 0.0625, 0.25)
+    check_pair(reference, 131, 0.0, 0.0)
+    check_pair(reference, 239, 0.25, 0.75)
+    check_pair(reference, 240, 0.5, -0.5)
+    check_pair(reference, 241, 0.0, 0.0)
+    check_pair(reference, 242, -0.25, 1.0)
+    check_pair(reference, 255, 0.0, 1.0)
+    check_pair(reference, 960, 0.0, 0.0)
+    let mut fir = false
+    let mut wet = false
+    for i in 962u64 .. 3501u64 {
+        let v = read_f32_le(reference, (i + 1) * 2)
+        if i < 1089 && !float.eq(v, 0.0) {
+            fir = true
+        }
+        if i > 2300 && !float.eq(v, 0.0) {
+            wet = true
+        }
+    }
+    assert(fir && wet)
+    for size in [128u64, 240u64, 256u64, 960u64] {
+        assert(timeline([size])? == reference)
+    }
+    assert(timeline([1, 126, 2, 110, 17, 701, 3, 5, 64])? == reference)
+    Ok(())
+}
+
+fn fresh(epoch: u64, first: u64, generation: u64) -> Result[sound.Plan, sound.Error] {
+    sound.prepare(
+        sound.Publication(epoch: epoch, first: first, generation: generation),
+        sound.create_mixer(2)?,
+        [
+            clip([1.0f32, 0.5f32], false, false),
+            sound.Input(format: format(2), source: Stream, spatial: false),
+        ],
+        2,
+        2,
+    )
+}
+
+fn refused(mut p: sound.Plan, events: List[sound.Event], ready: List[sound.Ready]) {
+    let mut dst = zero_bytes(16)
+    list.set_word_le(mut dst, 0, 42u64)
+    let receipt = bound bytes 0 {
+        result.is_err(sound.render(mut p, span(18, 2), events, ready, mut dst, 0))
+    }
+    assert(result.unwrap(receipt))
+    assert(sound.cursor(p) == 18 && list.word_le(dst, 0) == 42u64 && list.word_le(dst, 8) == 0u64)
+}
+
+@test
+fn law_atomic_refusal_and_stream_windows() -> Result[(), sound.Error] {
+    let mut p = fresh(7, 17, 1)?
+    let mut out = zero_bytes(32)
+    let _ = sound.render(
+        mut p,
+        span(17, 1),
+        [event(17, 0, Start), event(17, 1, Start)],
+        [],
+        mut out,
+        1,
+    )?
+    check_pair(out, 0, 1.0, 1.0)
+    refused(mut p, [event(18, 0, Stop), event(20, 0, Start)], [])
+    refused(mut p, [event(19, 0, Start), event(18, 0, Stop)], [])
+    refused(mut p, [event(18, 0, Start), event(18, 0, Stop), event(18, 0, Start)], [])
+    refused(mut p, [event(18, 2, Start)], [])
+    refused(mut p, [event(17, 0, Stop)], [])
+    refused(mut p, [sound.Event(epoch: 6, frame: 18, slot: 0, action: Stop)], [])
+    refused(mut p, [event(18, 0, Pan(target: 1.1, frames: 1))], [])
+    refused(mut p, [event(18, 0, Gain(target: float.from_bits32(0x7f800000u32), frames: 0))], [])
+    refused(
+        mut p,
+        [],
+        [
+            window(18, [0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+            window(18, [0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+        ],
+    )
+    refused(
+        mut p,
+        [],
+        [
+            sound.Ready(
+                slot: 1,
+                span: span(18, 2),
+                format: format(2),
+                offset: 1,
+                pcm: zero_bytes(16),
+            ),
+        ],
+    )
+    refused(
+        mut p,
+        [],
+        [
+            sound.Ready(
+                slot: 1,
+                span: span(18446744073709551615, 1),
+                format: format(2),
+                offset: 0,
+                pcm: zero_bytes(8),
+            ),
+        ],
+    )
+    assert(result.is_err(sound.render(mut p, span(18, 2), [], [], mut out, 3)))
+    assert(result.is_err(sound.render(mut p, span(19, 1), [], [], mut out, 1)))
+    assert(result
+        .is_err(sound.render(
+        mut p,
+        sound.Frames(epoch: 8, first: 18, count: 1),
+        [],
+        [],
+        mut out,
+        1,
+    )))
+    let _ = sound.render(
+        mut p,
+        span(18, 2),
+        [],
+        [window(19, [0.0f32, 0.0f32, 0.25f32, -0.5f32])],
+        mut out,
+        2,
+    )?
+    check_pair(out, 1, 0.5, 0.5)
+    check_pair(out, 2, 0.25, -0.5)
+    Ok(())
+}
+
+@test
+fn law_publication_boundary_and_epoch() -> Result[(), sound.Error] {
+    let a = fresh(7, 17, 2)?
+    let (b, stale, ok) = sound.publish(take a, fresh(7, 17, 2)?)
+    assert(!ok && sound.publication(stale).generation == 2)
+    let (c, early, accepted) = sound.publish(take b, fresh(7, 18, 3)?)
+    assert(!accepted && sound.cursor(early) == 18)
+    let (mut d, old, swapped) = sound.publish(take c, fresh(7, 17, 3)?)
+    assert(swapped && sound.publication(old).generation == 2)
+    let mut dst = zero_bytes(8)
+    let _ = sound.render(mut d, span(17, 1), [event(17, 0, Start)], [], mut dst, 0)?
+    let (mut active, retired, changed) = sound.publish(take d, fresh(8, 0, 4)?)
+    assert(changed && sound.cursor(retired) == 18 && sound.cursor(active) == 0)
+    let next = sound.Frames(epoch: 8, first: 0, count: 1)
+    assert(result.is_err(sound.render(mut active, next, [event(0, 0, Start)], [], mut dst, 0)))
+    let _ = sound.render(mut active, next, [], [], mut dst, 0)?
+    assert(list.word_le(dst, 0) == 0u64)
+    let (retained, rejected, changed_back) = sound.publish(take active, fresh(7, 1, 5)?)
+    assert(
+        !changed_back
+            && sound.publication(retained).epoch == 8
+            && sound.publication(rejected).epoch == 7,
+    )
+    Ok(())
+}

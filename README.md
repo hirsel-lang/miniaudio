@@ -1,9 +1,9 @@
 # hirsel.ai/miniaudio
 
-Deterministic 48 kHz stereo spatial mixing, MIT KEMAR HRTF, a Butterworth occlusion
-filter, and Schroeder reverb. The mixer and HRTF lookup are pure Hirsel and take no
-capability grant. PCM buffers use little-endian interleaved f32 samples. The spatial
-mixer exposes a Doppler pitch ratio for callers that resample voice input.
+Native 48 kHz playback and capture. The mixer, spatial types and DSP functions
+now live in [hirsel.ai/sound](sound/README.md). Use the sound package for
+rendering and the miniaudio package for device I/O. Both accept interleaved
+little-endian f32 PCM.
 
 ## Device I/O
 
@@ -57,7 +57,7 @@ hirsel fmt --check .
 hirsel check . --frozen
 hirsel audit . --frozen
 HIRSEL_MAX_JOBS=2 hirsel test . --all --locked --rerun \
-  --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
+  --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 hirsel pack . --frozen -o miniaudio.hpkg
 ```
 
@@ -71,9 +71,9 @@ before that. CI runs it on every change.
 ## HRTF data
 
 Bill Gardner and Keith Martin, *HRTF Measurements of a KEMAR Dummy-Head Microphone*,
-MIT Media Lab, May 1994. The table in `kemar.hirsel` comes from
+MIT Media Lab, May 1994. The table in `sound/kemar.hirsel` comes from
 [compact.tar.Z](https://sound.media.mit.edu/resources/KEMAR/compact.tar.Z).
-Regenerate it with `python3 scripts/gen_kemar_table.py compact kemar.hirsel`.
+Regenerate it with `python3 scripts/gen_kemar_table.py compact sound/kemar.hirsel`.
 The measurement license is in `vendor/kemar/LICENSE`; see `NOTICES.md` for
 third-party notices.
 
@@ -85,9 +85,7 @@ with no imports. `web/parity/run.sh` checks that build. It renders a 48-block
 tape (960-frame stereo blocks, eight voices covering every attenuation model,
 gain smoothing, occlusion, HRTF switching, deactivation, voice reset, reverb
 changes and Doppler pitch) as a compute module in Chrome and as a native
-program, and requires the two outputs to be byte-identical. A package that
-depends on miniaudio still declares `authority: [Foreign]`, even when it never
-opens a device.
+program, and requires the two outputs to be byte-identical. The tape depends on sound with empty authority.
 
 ### Browser device
 

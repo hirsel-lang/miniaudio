@@ -1,0 +1,384 @@
+pub type Format {
+    rate: u64,
+    channels: u64
+}
+
+pub type Frames {
+    epoch: u64,
+    first: u64,
+    count: u64
+}
+
+pub type Ready: cross {
+    slot: u64,
+    span: Frames,
+    format: Format,
+    offset: u64,
+    pcm: Bytes
+}
+
+pub type Publication {
+    epoch: u64,
+    first: u64,
+    generation: u64
+}
+
+pub type Action = Start | Stop | Gain(target: f32, frames: u64) | Pan(target: f32, frames: u64)
+
+pub type Event {
+    epoch: u64,
+    frame: u64,
+    slot: u64,
+    action: Action
+}
+
+pub type Source: cross = Clip(pcm: Bytes, looping: bool) | Stream
+
+pub type Input: cross {
+    format: Format,
+    source: Source,
+    spatial: bool
+}
+
+type Ramp {
+    value: f32,
+    target: f32,
+    remaining: u64
+}
+
+type Track: send {
+    gain: Ramp,
+    pan: Ramp,
+    playing: bool,
+    position: u64,
+    window: u64,
+    impulse: List[(f32, f32)],
+    fade: f32,
+}
+
+pub opaque type Plan: send {
+    publication: Publication,
+    cursor: u64,
+    mixer: Mixer,
+    inputs: List[Input],
+    tracks: List[Track],
+    max_events: u64,
+    max_windows: u64,
+}
+
+fn ramp(value: f32) -> Ramp noalloc {
+    Ramp(value: value, target: value, remaining: 0)
+}
+
+fn aim(mut r: Ramp, target: f32, frames: u64) noalloc {
+    r.target = target
+    r.remaining = frames
+    if frames == 0 {
+        r.value = target
+    }
+}
+
+fn advance(mut r: Ramp) -> f32 noalloc {
+    if r.remaining == 1 {
+        r.value = r.target
+    } else if r.remaining > 1 {
+        let n: f32 = float.from_int(r.remaining)
+        r.value = r.value + (r.target - r.value) / n
+    }
+    if r.remaining > 0 {
+        r.remaining = r.remaining - 1
+    }
+    r.value
+}
+
+fn valid_input(input: Input) -> bool noalloc {
+    let n = input.format.channels
+    if input.format.rate != SAMPLE_RATE || (n != 1 && n != 2) || (input.spatial && n != 1) {
+        return false
+    }
+    match input.source {
+        Clip(pcm: pcm, looping: _) => list.len(pcm) > 0 && list.len(pcm) % (4 * n) == 0,
+        Stream => true,
+    }
+}
+
+pub fn prepare(
+    publication: Publication,
+    take mixer: Mixer,
+    take inputs: List[Input],
+    max_events: u64,
+    max_windows: u64,
+) -> Result[Plan, Error] {
+    if list.len(inputs) != list.len(mixer.voices) {
+        return Error(BadArg)
+    }
+    let mut tracks: List[Track] = list.with_capacity(list.len(inputs))
+    for i in 0u64 .. list.len(inputs) {
+        if !valid_input(inputs[i]) {
+            return Error(BadArg)
+        }
+        let mut impulse: List[(f32, f32)] = list.new()
+        let mut fade = 1.0f32
+        if inputs[i].spatial {
+            if mixer.voices[i].use_hrtf {
+                list.fill(mut impulse, HRTF_TAPS, (0.0f32, 0.0f32))
+            }
+            let pos = local_offset(mixer, mixer.voices[i])
+            fade = coefficients(mut mixer.voices[i], mixer.hrtf, mut impulse, pos)
+        }
+        list.push(
+            mut tracks,
+            Track(
+                gain: ramp(1.0),
+                pan: ramp(0.0),
+                playing: false,
+                position: 0,
+                window: 0,
+                impulse: take impulse,
+                fade: fade,
+            ),
+        )
+    }
+    Ok(Plan(
+        publication: publication,
+        cursor: publication.first,
+        mixer: take mixer,
+        inputs: take inputs,
+        tracks: take tracks,
+        max_events: max_events,
+        max_windows: max_windows,
+    ))
+}
+
+pub fn cursor(plan: Plan) -> u64 noalloc {
+    plan.cursor
+}
+
+pub fn publication(plan: Plan) -> Publication noalloc {
+    plan.publication
+}
+
+/// Returns (active, retired or rejected, accepted) without dropping either owner.
+pub fn publish(take current: Plan, take candidate: Plan) -> (Plan, Plan, bool) noalloc {
+    let a = current.publication
+    let b = candidate.publication
+    if b.generation > a.generation
+        && b.first == candidate.cursor
+        && (b.epoch > a.epoch || (b.epoch == a.epoch && b.first == current.cursor)) {
+        (take candidate, take current, true)
+    } else {
+        (take current, take candidate, false)
+    }
+}
+
+fn valid_action(action: Action) -> bool noalloc {
+    match action {
+        Gain(target: g, frames: _) => float.ge(g, 0.0) && float.to_bits32(g) != 0x7f800000u32,
+        Pan(target: p, frames: _) => float.ge(p, -1.0) && float.le(p, 1.0),
+        Start => true,
+        Stop => true,
+    }
+}
+
+fn fits(offset: u64, count: u64, capacity: u64) -> bool noalloc {
+    offset <= capacity && count <= capacity - offset
+}
+
+fn valid_window(plan: Plan, w: Ready) -> bool noalloc {
+    if w.slot >= list.len(plan.inputs)
+        || w.span.epoch != plan.publication.epoch
+        || w.span.count == 0
+        || option.is_none(int.checked_add(w.span.first, w.span.count)) {
+        return false
+    }
+    let input = plan.inputs[w.slot]
+    match input.source {
+        Clip(pcm: _, looping: _) => false,
+        Stream => w.format.rate == input.format.rate
+            && w.format.channels == input.format.channels
+            && fits(w.offset, w.span.count, list.len(w.pcm) / (4 * input.format.channels)),
+    }
+}
+
+fn validate(
+    plan: Plan,
+    span: Frames,
+    events: List[Event],
+    ready: List[Ready],
+    offset: u64,
+    capacity: u64,
+) -> Result[(), Error] noalloc {
+    if !fits(offset, span.count, capacity)
+        || option.is_none(int.checked_add(span.first, span.count))
+        || list.len(events) > plan.max_events
+        || list.len(ready) > plan.max_windows {
+        return Error(OutOfRange)
+    }
+    if span.epoch != plan.publication.epoch || span.first != plan.cursor {
+        return Error(BadArg)
+    }
+    let mut previous = span.first
+    for e in events {
+        if e.epoch != span.epoch
+            || e.frame < previous
+            || e.frame >= span.first + span.count
+            || e.slot >= list.len(plan.inputs)
+            || !valid_action(e.action) {
+            return Error(BadArg)
+        }
+        previous = e.frame
+    }
+    let mut slot = 0u64
+    let mut end = 0u64
+    for w in ready {
+        if !valid_window(plan, w) || w.slot < slot || (w.slot == slot && w.span.first < end) {
+            return Error(BadArg)
+        }
+        slot = w.slot
+        end = w.span.first + w.span.count
+    }
+    Ok(())
+}
+
+fn apply(mut track: Track, action: Action) noalloc {
+    match action {
+        Start => {
+            track.playing = true
+            track.position = 0
+        },
+        Stop => {
+            track.playing = false
+        },
+        Gain(target: target, frames: n) => aim(mut track.gain, target, n),
+        Pan(target: target, frames: n) => aim(mut track.pan, target, n),
+    }
+}
+
+fn pair(pcm: Bytes, frame: u64, channels: u64) -> (f32, f32) noalloc {
+    let at = frame * channels * 4
+    let l = read_pcm(pcm, at)
+    (
+        l,
+        if channels == 1 {
+            l
+        } else {
+            read_pcm(pcm, at + 4)
+        },
+    )
+}
+
+fn source_sample(
+    mut track: Track,
+    input: Input,
+    ready: List[Ready],
+    slot: u64,
+    frame: u64,
+) -> (f32, f32) noalloc {
+    if !track.playing {
+        return (0.0, 0.0)
+    }
+    let channels = input.format.channels
+    match input.source {
+        Clip(pcm: pcm, looping: looping) => {
+            let sample = pair(pcm, track.position, channels)
+            track.position += 1
+            if track.position == list.len(pcm) / (channels * 4) {
+                track.position = 0
+                track.playing = looping
+            }
+            sample
+        },
+        Stream => {
+            while track.window < list.len(ready) {
+                let w = ready[track.window]
+                if w.slot != slot || frame < w.span.first {
+                    break
+                }
+                let index = frame - w.span.first
+                if index < w.span.count {
+                    return pair(w.pcm, w.offset + index, channels)
+                }
+                track.window += 1
+            }
+            (0.0, 0.0)
+        },
+    }
+}
+
+fn voice_sample(
+    mut track: Track,
+    mut voice: Voice,
+    input: Input,
+    ready: List[Ready],
+    slot: u64,
+    frame: u64,
+) -> (f32, f32) noalloc {
+    let (a, b) = source_sample(mut track, input, ready, slot, frame)
+    let (l, r) = if input.spatial {
+        if voice.active {
+            spatial_sample(mut voice, track.impulse, track.fade, a)
+        } else {
+            (0.0f32, 0.0f32)
+        }
+    } else {
+        (a, b)
+    }
+    let gain = advance(mut track.gain)
+    let pan = advance(mut track.pan)
+    (l * gain * (1.0 - std.float.max_f32(0.0, pan)), r * gain * (1.0 + std.float.min_f32(0.0, pan)))
+}
+
+/// Overwrites only the requested stereo destination frames. Refusal leaves state and output intact.
+pub fn render(
+    mut plan: Plan,
+    span: Frames,
+    events: List[Event],
+    ready: List[Ready],
+    mut out: Bytes,
+    offset: u64,
+) -> Result[u64, Error] noalloc {
+    validate(plan, span, events, ready, offset, list.len(out) / 8)?
+    let mut window = 0u64
+    for slot in 0u64 .. list.len(plan.tracks) {
+        plan.tracks[slot].window = window
+        while window < list.len(ready) && ready[window].slot == slot {
+            window += 1
+        }
+    }
+    let mut event = 0u64
+    for i in 0u64 .. span.count {
+        let frame = span.first + i
+        while event < list.len(events) && events[event].frame == frame {
+            let e = events[event]
+            apply(mut plan.tracks[e.slot], e.action)
+            event += 1
+        }
+        let mut left = 0.0f32
+        let mut right = 0.0f32
+        for slot in 0u64 .. list.len(plan.tracks) {
+            let (
+                l,
+                r,
+            ) = voice_sample(
+                mut plan.tracks[slot],
+                mut plan.mixer.voices[slot],
+                plan.inputs[slot],
+                ready,
+                slot,
+                frame,
+            )
+            left += l
+            right += r
+        }
+        if dsp.reverb_enabled(plan.mixer.reverb) {
+            let (l, r) = dsp.apply_reverb(mut plan.mixer.reverb, left, right)
+            left = l
+            right = r
+        }
+        let at = (offset + i) * 8
+        write_pcm(mut out, at, left)
+        write_pcm(mut out, at + 4, right)
+    }
+    plan.cursor += span.count
+    Ok(span.count)
+}

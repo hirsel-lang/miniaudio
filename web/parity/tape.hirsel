@@ -11,7 +11,7 @@ pub const VOICES: u64 = 8
 pub const BLOCK_BYTES: u64 = BLOCK_FRAMES * 8 + VOICES * 4
 
 pub type Tape {
-    mixer: miniaudio.Mixer,
+    mixer: sound.Mixer,
     mono: Bytes,
     stereo: Bytes,
     seed: u32,
@@ -20,7 +20,7 @@ pub type Tape {
 }
 
 pub fn init() -> Tape {
-    let mixer = match miniaudio.create_mixer(VOICES) {
+    let mixer = match sound.create_mixer(VOICES) {
         Ok(take m) => take m,
         Error(_) => fail("create_mixer refused the tape's voice count"),
     }
@@ -38,8 +38,8 @@ pub fn init() -> Tape {
     )
 }
 
-fn v3(x: f32, y: f32, z: f32) -> miniaudio.Vec3 {
-    miniaudio.Vec3(x: x, y: y, z: z)
+fn v3(x: f32, y: f32, z: f32) -> sound.Vec3 {
+    sound.Vec3(x: x, y: y, z: z)
 }
 
 fn f(n: u64) -> f32 {
@@ -65,7 +65,7 @@ fn source(mut t: Tape, voice: u64) {
     }
 }
 
-fn check(mut t: Tape, r: Result[(), miniaudio.Error]) {
+fn check(mut t: Tape, r: Result[(), sound.Error]) {
     if let Error(_) = r {
         t.failures = t.failures + 1
     }
@@ -75,10 +75,10 @@ fn spatial(mut t: Tape, voice: u64) {
     let b = f(t.block)
     let k = f(voice)
     let attenuation = match voice % 4 {
-        0 => miniaudio.NoAttenuation,
-        1 => miniaudio.Inverse,
-        2 => miniaudio.Linear,
-        _ => miniaudio.Exponential,
+        0 => sound.NoAttenuation,
+        1 => sound.Inverse,
+        2 => sound.Linear,
+        _ => sound.Exponential,
     }
     let smooth: u64 = match voice % 3 {
         0 => 0,
@@ -89,7 +89,7 @@ fn spatial(mut t: Tape, voice: u64) {
     let angle = b * 0.21 * (k + 1.0)
     let (s, c) = std.float.sin_cos_f32(angle)
     let radius = 2.0 + k * 3.5
-    let r = miniaudio.set_voice_spatial(
+    let r = sound.set_voice_spatial(
         mut t.mixer,
         voice,
         v3(radius * s, k - 3.0, 0.0 - radius * c),
@@ -109,14 +109,14 @@ fn spatial(mut t: Tape, voice: u64) {
         2 => 2.5f32,
         _ => 6.0f32,
     }
-    if let Error(_) = miniaudio.set_voice_occlusion(mut t.mixer, voice, thickness) {
+    if let Error(_) = sound.set_voice_occlusion(mut t.mixer, voice, thickness) {
         t.failures = t.failures + 1
     }
     // Even voices use the KEMAR HRTF, odd voices pan; voice 5 switches to HRTF at block 16
     // and voice 6 falls silent from block 30.
     let hrtf = voice % 2 == 0 || (voice == 5 && t.block >= 16)
     let active = !(voice == 6 && t.block >= 30)
-    let r2 = miniaudio.set_voice_flags(mut t.mixer, voice, active, hrtf, 0.4 + k * 0.05)
+    let r2 = sound.set_voice_flags(mut t.mixer, voice, active, hrtf, 0.4 + k * 0.05)
     check(mut t, r2)
 }
 
@@ -124,7 +124,7 @@ fn spatial(mut t: Tape, voice: u64) {
 pub fn step(mut t: Tape, mut out: Bytes) {
     let b = f(t.block)
     let (ls, lc) = std.float.sin_cos_f32(b * 0.13)
-    let listened = miniaudio.set_listener(
+    let listened = sound.set_listener(
         mut t.mixer,
         v3(b * 0.05, 0.0, 0.0),
         v3(ls, 0.0, 0.0 - lc),
@@ -132,39 +132,39 @@ pub fn step(mut t: Tape, mut out: Bytes) {
     )
     check(mut t, listened)
     if t.block == 0 {
-        let wet = miniaudio.set_reverb(mut t.mixer, 0.35, 1.4)
+        let wet = sound.set_reverb(mut t.mixer, 0.35, 1.4)
         check(mut t, wet)
     }
     if t.block == 24 {
-        let dry = miniaudio.set_reverb(mut t.mixer, 0.12, 0.3)
+        let dry = sound.set_reverb(mut t.mixer, 0.12, 0.3)
         check(mut t, dry)
     }
     if t.block == 12 {
-        let first = miniaudio.reset_voice(mut t.mixer, 2)
+        let first = sound.reset_voice(mut t.mixer, 2)
         check(mut t, first)
-        let second = miniaudio.reset_voice(mut t.mixer, 3)
+        let second = sound.reset_voice(mut t.mixer, 3)
         check(mut t, second)
     }
     for v in 0u64 .. VOICES {
         spatial(mut t, v)
         source(mut t, v)
         let rendered = if v == 0 {
-            miniaudio.render_voice(mut t.mixer, v, t.mono, mut t.stereo)
+            sound.render_voice(mut t.mixer, v, t.mono, mut t.stereo)
         } else {
-            miniaudio.mix_add(mut t.mixer, v, t.mono, mut t.stereo)
+            sound.mix_add(mut t.mixer, v, t.mono, mut t.stereo)
         }
         if let Error(_) = rendered {
             t.failures = t.failures + 1
         }
     }
-    if let Error(_) = miniaudio.apply_reverb(mut t.mixer, mut t.stereo) {
+    if let Error(_) = sound.apply_reverb(mut t.mixer, mut t.stereo) {
         t.failures = t.failures + 1
     }
     for i in 0u64 .. BLOCK_FRAMES * 8 {
         out[i] = t.stereo[i]
     }
     for v in 0u64 .. VOICES {
-        let ratio = match miniaudio.doppler_pitch(t.mixer, v) {
+        let ratio = match sound.doppler_pitch(t.mixer, v) {
             Ok(x) => x,
             Error(_) => -1.0f32,
         }
