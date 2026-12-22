@@ -615,6 +615,52 @@ fn law_null_backend_clean_init_and_lifecycle(
     Ok(())
 }
 
+/// Law (starved and flooded null devices): a playback device asked for more frames than
+/// were pushed plays each pushed frame once and counts every other frame as an underrun; a
+/// capture device nobody reads keeps the first ring of frames, counts every later frame as
+/// an overrun, and counts the shortfall of a longer read as an underrun. Stopping joins the
+/// device thread, so the counts are exact.
+/// Catches: a callback that repeats or drops queued frames when it runs short, or a partial
+/// period counted as wholly played, wholly missing or not at all.
+@test
+fn law_starved_and_flooded_frames_are_counted(
+    f: Foreign[miniaudio.Audio],
+    c: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    // 700 frames end part way through the third 256-frame period.
+    let mut samples: List[f32] = list.new()
+    for i in 1u64 .. 1401 {
+        let x: f64 = float.from_int(i)
+        list.push(mut samples, float.narrow(x / 2048.0))
+    }
+    let pcm = pack_f32_le(samples)
+    let mut out = miniaudio.open_device(f, Playback, 2, 1024, true)?
+    assert(miniaudio.push_playback(mut out, pcm)? == 700)
+    miniaudio.start_device(mut out)?
+    while miniaudio.device_stats(out)?.callback_frames_total < 1024 {
+        std.clock.sleep_ns(c, 1_000_000)
+    }
+    miniaudio.stop_device(mut out)?
+    let played = miniaudio.device_stats(out)?
+    assert(played.callback_frames_total - played.playback_underruns == 700)
+    assert(played.playback_overruns == 0)
+    let mut heard = zero_bytes(1024 * 8)
+    assert(miniaudio.pull_null_consumed(mut out, mut heard)? == 700)
+    assert(list.slice(heard, 0, 700 * 8) == list.slice(pcm, 0, 700 * 8))
+    let mut inp = miniaudio.open_device(f, Capture, 2, 600, true)?
+    miniaudio.start_device(mut inp)?
+    while miniaudio.device_stats(inp)?.callback_frames_total < 1024 {
+        std.clock.sleep_ns(c, 1_000_000)
+    }
+    miniaudio.stop_device(mut inp)?
+    let recorded = miniaudio.device_stats(inp)?
+    assert(recorded.callback_frames_total - recorded.capture_overruns == 600)
+    assert(recorded.capture_underruns == 0)
+    assert(miniaudio.pull_capture(mut inp, mut heard)? == 600)
+    assert(miniaudio.device_stats(inp)?.capture_underruns == 424)
+    Ok(())
+}
+
 @test
 fn law_named_target_validation(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] waits {
     match miniaudio.open_device_on(f, Playback, Id("sink"), 2, 256, true) {

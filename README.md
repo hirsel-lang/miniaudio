@@ -61,13 +61,12 @@ HIRSEL_MAX_JOBS=2 hirsel test . --all --locked --rerun \
 hirsel pack . --frozen -o miniaudio.hpkg
 ```
 
-The unplug law runs its device checks only on a private PipeWire graph with
-exactly two sinks and two sources. Use non-lingering virtual adapters named
-`hma-default-sink` and `hma-default-source` as defaults, plus `hma-test-sink`
-and `hma-test-source`. Run one backend at a time with a fresh graph. The graph
-owner must observe both links to the test nodes, disconnect their owners while
-the streams are active, and reject any link to either default. A headless
-pass alone provides no evidence of unplug handling.
+The unplug law runs its device checks only on a PipeWire graph with exactly the
+default and test sinks and sources it names, and passes without checking
+anything elsewhere. `scripts/test-unplug.sh` builds that graph on a private
+PipeWire server, waits until both streams are linked to the test devices and to
+neither default, removes the devices under them, and fails if the law ended
+before that. CI runs it on every change.
 
 ## HRTF data
 
