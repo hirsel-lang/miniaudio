@@ -1,4 +1,4 @@
-//! Low-level foreign function bindings to the contained miniaudio device backend.
+//! Low-level foreign function bindings to the miniaudio device backend, a native archive.
 
 pub fn device_create(
     f: Foreign[miniaudio.Audio],

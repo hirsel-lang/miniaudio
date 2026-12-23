@@ -1,5 +1,3 @@
-// Laws for hirsel.ai/sound.
-// Each law names the bug it catches.
 fn zero_bytes(size: u64) -> Bytes {
     let mut b: Bytes = list.with_capacity(size)
     list.fill(mut b, size, 0)
@@ -28,7 +26,7 @@ fn abs_f64(x: f64) -> f64 {
     }
 }
 
-/// Law 2 (Spatializer hand-derived oracle): a source to the listener's right is
+/// Spatializer hand-derived oracle: a source to the listener's right is
 /// louder in the right channel by the exact gain the sound formula gives.
 /// Catches: wrong listener basis, handedness flip, broken channel panning, or
 /// distance attenuation diverging from sound's spatializer formula.
@@ -79,7 +77,7 @@ fn law_spatializer_right_channel_oracle() -> Result[(), sound.Error] {
     Ok(())
 }
 
-/// Law 3 (Occlusion monotonicity): a thicker occluder never raises the low-pass cutoff.
+/// Occlusion monotonicity: a thicker occluder never raises the low-pass cutoff.
 /// Catches: non-monotonic occlusion-to-cutoff curve or inverted filter mapping.
 @test
 fn law_occlusion_thicker_never_raises_cutoff() -> Result[(), sound.Error] {
@@ -103,7 +101,7 @@ fn law_occlusion_thicker_never_raises_cutoff() -> Result[(), sound.Error] {
 const RIGHT_IR: FrozenBytes =
     b"\x00\x00\xfe\xb1\xff\xff\x02\x13\xff\xff\xfd\x66\xff\xff\x2b\x08\xff\xff\x37\xc2\xff\xff\xb0\x1e\xff\xff\xc8\x49\x00\x00\x30\x50\xff\xff\x19\x01\x00\x01\xfc\xdf\x00\x00\x4b\xf7\xff\xff\x4d\x8c\x00\x01\xd1\x1c\x00\x00\xe9\x84\xff\xff\x30\xb4\x00\x00\x06\xc5\xff\xfd\xda\x59\xff\xfe\xeb\xf5\xff\xfe\xdf\xd3\x00\x03\xdd\x96\x00\x01\x00\x55\xff\xfd\xf7\xee\x00\x05\xde\x24\x00\x11\xea\x8a\x00\x08\x0c\x2d\x00\x01\x06\xb0\x00\x0e\xfe\xfc\xff\xef\x11\xda\xff\xef\x14\xb5\x00\x8e\x09\x22\x02\x8c\x06\x5b\x02\x2d\x08\x8d\x01\x64\xfc\xb6\x04\x35\xf8\x38\x03\x24\xfa\xc6\x01\xfd\xf9\x5a\x03\xa4\xf3\x09\x02\x7f\xf0\xe4\x01\x7b\xf4\x09\x02\x45\xf5\xe7\x05\x86\xfc\xd4\x0d\xf5\x01\x56\x14\xce\x01\x79\x0e\x58\xff\x29\x02\xec\x01\x09\xff\x9d\x04\x4f\xfe\x3b\x04\x5a\xf8\x89\x04\x29\xf5\x47\x05\x71\xf5\x29\x03\xa1\xf4\x03\xff\xd2\xf5\x66\xff\xa1\xf8\xf4\x01\x42\xfb\x2b\xfe\xfa\xfc\xa1\xfc\x04\xff\x04\xfb\x96\x01\x94\xfa\x7f\x02\xd6\xf9\x4b\x03\xef\xfb\x3a\x04\xa8\xfe\xe8\x04\x01\xff\x1e\x02\xa6\xfe\x73\x02\x16\xff\x2d\x01\x69\x01\x11\xff\x4e\x01\x9a\xfd\xaa\x01\xdd\xfc\xfa\x03\x4a\xfc\x84\x03\x45\xfb\xc8\x01\x10\xfb\x69\xff\xdc\xfb\xfa\xff\xba\xfc\xcb\xfe\x98\xfe\x10\xfe\x86\xff\x22\x00\x03\xff\xe2\xff\x7d\x00\x7f\xfd\x98\x00\xc5\xfd\xd0\x00\xdc\xff\x05\x00\xa7\xff\x25\x00\x76\xff\x99\x00\x1e\x00\xfe\xff\xce\x00\x80\xff\x7f\xff\x69\xff\x24\xff\x9c\xff\x05\x00\x28\xfe\xbd\x00\x83\xfe\xa6\x01\x1c\xfe\xab\x00\xf6\xfe\xa8\xff\x97\xfe\xa0\xfe\x53\xfe\xd6\xfe\x82\xff\x51\xff\x3d\xff\x9d\xff\xc4\xff\xd3\xff\xe2\xff\xf2\xff\x52\x00\x0f\xfe\x3e\x00\x29\xfd\x94\x00\x25\xfe\xbc\xff\xf0\x00\x64\xff\xb7\x00\xd0\xff\xa7\xff\xdb\xff\x99\xff\x2b\xff\x7e\xfe\xdf\xff\x58\xff\x1c\xff\x3f\xff\xf3\xff\x5c\x00\x49\xff\x6d\xff\xe1\xff\x5d\xff\x1a\xff\x69\xfe\xa5\xff\x8c\xfe\xba\xff\xb6\xff\x52\xff\xca\x00\x02\xff\xcd\x00\x2e\xff\xb7\xff\xb8\xff\x9e\xff\x35\xff\xa3\xff\x68\xff\x98\x00\x54\xff\x8e\x00\xc1\xff\x82\x00\x82\xff\x7b\x00\x12\xff\x76\xff\x98\xff\x65\xff\x50\xff\x56\xff\xb8\xff\x3d\x00\x52\xff\x54\x00\x41\xff\x90\xff\xcc\xff\xc8\xff\x81\xff\xe6\xff\x64"
 
-/// Law 4 (HRTF impulse equals KEMAR IR): a unit impulse through the HRTF path
+/// HRTF impulse equals KEMAR IR: a unit impulse through the HRTF path
 /// equals the MIT Media Lab KEMAR impulse response for that direction.
 /// Catches: wrong KEMAR direction lookup, ear swap bug, or broken FIR
 /// convolution in the per-voice HRTF path.
@@ -215,7 +213,7 @@ fn law_doppler_uses_radial_velocity() -> Result[(), sound.Error] {
     Ok(())
 }
 
-/// Law 7 (Zero-alloc HRTF `mix_add`): repeated HRTF `mix_add` calls with
+/// Zero-alloc HRTF `mix_add`: repeated HRTF `mix_add` calls with
 /// azimuth, ear-swap, and elevation changes allocate zero bytes (`bound bytes 0`)
 /// and accumulate the exact MIT KEMAR binaural impulse responses.
 /// Catches: per-call KEMAR tap allocation in `mix_add`/`render_voice`, stale tap
@@ -246,7 +244,7 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
     let _ = sound.hrtf_lookup_ir(90.0f32, 45.0f32, mut ir_elev)?
     let bound_res = bound bytes 0 {
         let mut total: u64 = 0
-        // 1. Right (+90 deg azimuth, 0 deg elevation, unswapped).
+        // Right (+90 deg azimuth, 0 deg elevation, unswapped).
         let _ = result
             .unwrap(sound.set_voice_spatial(
             mut mixer,
@@ -261,7 +259,7 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
             0,
         ))
         total = total + result.unwrap(sound.mix_add(mut mixer, 0, impulse_bytes, mut accum_right))
-        // 2. Left (-90 deg azimuth, 0 deg elevation, ear-swapped).
+        // Left (-90 deg azimuth, 0 deg elevation, ear-swapped).
         let _ = result
             .unwrap(sound.set_voice_spatial(
             mut mixer,
@@ -276,7 +274,7 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
             0,
         ))
         total = total + result.unwrap(sound.mix_add(mut mixer, 1, impulse_bytes, mut accum_left))
-        // 3. Elevated right (+90 deg azimuth, +45 deg elevation) accumulated onto accum_right.
+        // Elevated right (+90 deg azimuth, +45 deg elevation) accumulated onto accum_right.
         let _ = result
             .unwrap(sound.set_voice_spatial(
             mut mixer,
