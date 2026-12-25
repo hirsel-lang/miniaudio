@@ -15,7 +15,24 @@ pkg_v1.Package(
         ("dsp.hirsel", "dsp"),
         ("kemar.hirsel", "kemar"),
     ],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "math3d",
+            Published(
+                package: "hirsel.ai/math3d",
+                major: 1,
+                root: "sha256:4f6f9f0725aa601a72e09da1e174d4b2d9ae885eef639cd1bfd2a7cb57a6e6cf",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/math3d",
+                    rev: "24a15016d5d146f61d27d7cb45b826e8f32ca321",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [],
+            ),
+        ),
+    ],
     tests: Some(Tests(
         sources: [
             ("tests.hirsel", "tests"),

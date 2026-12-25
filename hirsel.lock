@@ -1,6 +1,14 @@
 // hirsel.lock: written by hirsel; do not edit.
 pkg_v1.Lock(
     packages: [
+        ("hirsel.ai/math3d@1", LockRow(
+            kind: Published(
+                version: "1.1.2",
+                root: "sha256:4f6f9f0725aa601a72e09da1e174d4b2d9ae885eef639cd1bfd2a7cb57a6e6cf",
+                source: Git(url: "https://github.com/hirsel-lang/math3d", rev: "24a15016d5d146f61d27d7cb45b826e8f32ca321"),
+            ),
+            edges: ["std@1"],
+        )),
         ("hirsel.ai/miniaudio@1", LockRow(
             kind: Member(
                 version: "1.2.1",
@@ -13,7 +21,7 @@ pkg_v1.Lock(
                 version: "1.0.0",
                 dir: "sound",
             ),
-            edges: ["std@1"],
+            edges: ["hirsel.ai/math3d@1", "std@1"],
         )),
         ("hirsel.ai/sound_output@1", LockRow(
             kind: Member(

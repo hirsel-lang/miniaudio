@@ -36,9 +36,9 @@ fn law_spatializer_right_channel_oracle() -> Result[(), sound.Error] {
     // Listener at origin facing -Z (right-handed).
     sound.set_listener(
         mut mixer,
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32),
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
     )?
     // Source at (+3, 0, -4): distance = 5.0, unitPos = (+0.6, 0, -0.8).
     // Inverse attenuation (min_dist=1, rolloff=1): gain = 1 / 5 = 0.2.
@@ -49,8 +49,8 @@ fn law_spatializer_right_channel_oracle() -> Result[(), sound.Error] {
     sound.set_voice_spatial(
         mut mixer,
         0,
-        sound.Vec3(x: 3.0f32, y: 0.0f32, z: -4.0f32),
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+        math3d.Vec3(x: 3.0f32, y: 0.0f32, z: -4.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
         1.0f32,
         100.0f32,
         1.0f32,
@@ -111,15 +111,15 @@ fn law_hrtf_impulse_equals_kemar_ir() -> Result[(), sound.Error] {
     // Listener at origin facing -Z; source directly to the right (+1, 0, 0) => az=90, el=0.
     sound.set_listener(
         mut mixer,
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32),
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
     )?
     sound.set_voice_spatial(
         mut mixer,
         0,
-        sound.Vec3(x: 1.0f32, y: 0.0f32, z: 0.0f32),
-        sound.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+        math3d.Vec3(x: 1.0f32, y: 0.0f32, z: 0.0f32),
+        math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
         1.0f32,
         100.0f32,
         1.0f32,
@@ -205,8 +205,8 @@ fn law_reverb_retains_history_across_blocks() -> Result[(), sound.Error] {
 @test
 fn law_doppler_uses_radial_velocity() -> Result[(), sound.Error] {
     let mut mixer = sound.create_mixer(1)?
-    let p = sound.Vec3(x: 10.0, y: 0.0, z: 0.0)
-    let approaching = sound.Vec3(x: -10.0, y: 120.0, z: 0.0)
+    let p = math3d.Vec3(x: 10.0, y: 0.0, z: 0.0)
+    let approaching = math3d.Vec3(x: -10.0, y: 120.0, z: 0.0)
     sound.set_voice_spatial(mut mixer, 0, p, approaching, 1.0, 100.0, 1.0, 1.0, NoAttenuation, 0)?
     let ratio = float.widen(sound.doppler_pitch(mixer, 0)?)
     assert(float.lt(abs_f64(ratio - 343.3 / 333.3), 1e-6))
@@ -221,8 +221,8 @@ fn law_doppler_uses_radial_velocity() -> Result[(), sound.Error] {
 @test
 fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
     let mut mixer = sound.create_mixer(2)?
-    let zero_v = sound.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32)
-    sound.set_listener(mut mixer, zero_v, sound.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32), zero_v)?
+    let zero_v = math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32)
+    sound.set_listener(mut mixer, zero_v, math3d.Vec3(x: 0.0f32, y: 0.0f32, z: -1.0f32), zero_v)?
     sound.set_voice_flags(mut mixer, 0, true, true, 1.0f32)?
     sound.set_voice_flags(mut mixer, 1, true, true, 1.0f32)?
     let _ = sound.set_voice_occlusion(mut mixer, 0, 0.0f32)?
@@ -249,7 +249,7 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
             .unwrap(sound.set_voice_spatial(
             mut mixer,
             0,
-            sound.Vec3(x: 1.0f32, y: 0.0f32, z: 0.0f32),
+            math3d.Vec3(x: 1.0f32, y: 0.0f32, z: 0.0f32),
             zero_v,
             1.0f32,
             100.0f32,
@@ -264,7 +264,7 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
             .unwrap(sound.set_voice_spatial(
             mut mixer,
             1,
-            sound.Vec3(x: -1.0f32, y: 0.0f32, z: 0.0f32),
+            math3d.Vec3(x: -1.0f32, y: 0.0f32, z: 0.0f32),
             zero_v,
             1.0f32,
             100.0f32,
@@ -279,7 +279,7 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
             .unwrap(sound.set_voice_spatial(
             mut mixer,
             0,
-            sound.Vec3(x: 1.0f32, y: 1.0f32, z: 0.0f32),
+            math3d.Vec3(x: 1.0f32, y: 1.0f32, z: 0.0f32),
             zero_v,
             1.0f32,
             100.0f32,
@@ -329,8 +329,8 @@ fn law_mix_add_hrtf_zero_alloc() -> Result[(), sound.Error] {
 @test
 fn law_occupied_voice_reset_matches_fresh_slot() -> Result[(), sound.Error] {
     let mut mixer = sound.create_mixer(2)?
-    let position = sound.Vec3(x: 1.0, y: 0.0, z: 0.0)
-    let velocity = sound.Vec3(x: 0.0, y: 0.0, z: 0.0)
+    let position = math3d.Vec3(x: 1.0, y: 0.0, z: 0.0)
+    let velocity = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
     let mono = pack_f32_le([1.0f32, 0.0f32, 0.0f32, 0.0f32])
     let silence = zero_bytes(4 * 4)
     let mut old = zero_bytes(4 * 8)

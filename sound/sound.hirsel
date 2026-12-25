@@ -6,10 +6,10 @@ pub const HRTF_TAPS: u64 = 128
 
 pub type AttenuationModel = NoAttenuation | Inverse | Linear | Exponential
 
-pub type Vec3 {
-    x: f32,
-    y: f32,
-    z: f32
+pub type Vec3 = math3d.Vec3
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 noalloc {
+    math3d.vec3.new(x, y, z)
 }
 
 pub type Error = BadArg | OutOfRange
@@ -46,26 +46,14 @@ pub opaque type Mixer: send {
     hrtf_taps: List[(f32, f32)],
 }
 
-fn zero() -> Vec3 noalloc {
-    Vec3(x: 0.0, y: 0.0, z: 0.0)
-}
-
 fn forward() -> Vec3 noalloc {
-    Vec3(x: 0.0, y: 0.0, z: -1.0)
-}
-
-fn dot(a: Vec3, b: Vec3) -> f32 noalloc {
-    a.x * b.x + a.y * b.y + a.z * b.z
-}
-
-fn cross(a: Vec3, b: Vec3) -> Vec3 noalloc {
-    Vec3(x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x)
+    math3d.vec3.new(0.0, 0.0, -1.0)
 }
 
 fn unit(v: Vec3, fallback: Vec3) -> Vec3 noalloc {
-    let n = float.sqrt(dot(v, v))
+    let n = math3d.vec3.length(v)
     if float.gt(n, 1e-6) {
-        Vec3(x: v.x / n, y: v.y / n, z: v.z / n)
+        math3d.vec3.scale(v, 1.0 / n)
     } else {
         fallback
     }
@@ -81,8 +69,8 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
         list.push(
             mut voices,
             Voice(
-                position: zero(),
-                velocity: zero(),
+                position: math3d.vec3.zero(),
+                velocity: math3d.vec3.zero(),
                 doppler_factor: 1.0,
                 attenuation: Inverse,
                 min_dist: 1.0,
@@ -106,8 +94,8 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
     let mut hrtf_taps: List[(f32, f32)] = list.with_capacity(HRTF_TAPS)
     list.fill(mut hrtf_taps, HRTF_TAPS, (0.0f32, 0.0f32))
     Ok(Mixer(
-        position: zero(),
-        velocity: zero(),
+        position: math3d.vec3.zero(),
+        velocity: math3d.vec3.zero(),
         direction: forward(),
         voices: take voices,
         reverb: dsp.reverb(),
@@ -240,17 +228,14 @@ fn distance_gain(v: Voice, distance: f32) -> f32 noalloc {
 }
 
 fn local_offset(m: Mixer, v: Voice) -> Vec3 noalloc {
-    let delta = Vec3(
-        x: v.position.x - m.position.x,
-        y: v.position.y - m.position.y,
-        z: v.position.z - m.position.z,
+    let delta = math3d.vec3.sub(v.position, m.position)
+    let right = unit(math3d.vec3.new(0.0 - m.direction.z, 0.0, m.direction.x), math3d.vec3.unit_x())
+    let up = math3d.vec3.cross(right, m.direction)
+    math3d.vec3.new(
+        math3d.vec3.dot(delta, right),
+        math3d.vec3.dot(delta, up),
+        math3d.vec3.dot(delta, m.direction),
     )
-    let right = unit(
-        Vec3(x: 0.0 - m.direction.z, y: 0.0, z: m.direction.x),
-        Vec3(x: 1.0, y: 0.0, z: 0.0),
-    )
-    let up = cross(right, m.direction)
-    Vec3(x: dot(delta, right), y: dot(delta, up), z: dot(delta, m.direction))
 }
 
 /// Computes the Doppler pitch ratio for a caller's resampler.
@@ -263,18 +248,14 @@ pub fn doppler_pitch(mixer: Mixer, voice_id: u64) -> Result[f32, Error] noalloc 
     if !float.gt(factor, 0.0) {
         return Ok(1.0)
     }
-    let delta = Vec3(
-        x: mixer.position.x - v.position.x,
-        y: mixer.position.y - v.position.y,
-        z: mixer.position.z - v.position.z,
-    )
-    let n = float.sqrt(dot(delta, delta))
+    let delta = math3d.vec3.sub(mixer.position, v.position)
+    let n = math3d.vec3.length(delta)
     if !float.gt(n, 0.0) {
         return Ok(1.0)
     }
     let speed = 343.3f32
-    let listener = std.float.min_f32(speed, dot(delta, mixer.velocity) / n * factor)
-    let source = std.float.min_f32(speed, dot(delta, v.velocity) / n * factor)
+    let listener = std.float.min_f32(speed, math3d.vec3.dot(delta, mixer.velocity) / n * factor)
+    let source = std.float.min_f32(speed, math3d.vec3.dot(delta, v.velocity) / n * factor)
     if float.ge(source, speed) {
         return Error(BadArg)
     }
@@ -318,7 +299,7 @@ fn coefficients(
     mut impulse: List[(f32, f32)],
     relative: Vec3,
 ) -> f32 noalloc {
-    let distance = float.sqrt(dot(relative, relative))
+    let distance = math3d.vec3.length(relative)
     let fade = distance_gain(v, distance)
     if v.use_hrtf {
         let (az, el) = if float.gt(distance, 1e-6) {

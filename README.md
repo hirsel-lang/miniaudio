@@ -74,7 +74,6 @@ before that. CI runs it on every change.
 Bill Gardner and Keith Martin, *HRTF Measurements of a KEMAR Dummy-Head Microphone*,
 MIT Media Lab, May 1994. The table in `sound/kemar.hirsel` comes from
 [compact.tar.Z](https://sound.media.mit.edu/resources/KEMAR/compact.tar.Z).
-Regenerate it with `python3 scripts/gen_kemar_table.py compact sound/kemar.hirsel`.
 The measurement license is in `vendor/kemar/LICENSE`; see `NOTICES.md` for
 third-party notices.
 
