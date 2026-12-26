@@ -1,0 +1,359 @@
+pub opaque type RegistrationToken: key {
+    owner: Unique,
+    number: u64,
+}
+
+pub type Setup {
+    token: RegistrationToken,
+    object: u32,
+    direction: u32,
+    rate: u32,
+    widths: List[u32],
+    capacity: u64,
+}
+
+pub type Command = SetUsage(Property, Bytes) | StartIO | StopIO | DestroyIO
+
+pub opaque type Owner[R] {
+    device: Device,
+    identity: Unique,
+    serial: u64,
+    registration: Option[R],
+}
+
+pub fn handover[R](take dev: Device) -> Result[Owner[R], (Error, Device)] {
+    if device_state(dev) != Stopped || dev.proc_id != 0 || option.is_none(dev.session.callback) {
+        return Error((InvalidState, take dev))
+    }
+    Ok(Owner(device: take dev, identity: unique.new(), serial: 0, registration: None))
+}
+
+pub fn registration_state[R](owner: Owner[R]) -> DeviceState noalloc {
+    device_state(owner.device)
+}
+
+pub fn refresh_registration[R](
+    mut owner: Owner[R],
+    read: scoped fn(Property) -> Result[Bytes, Error] waits,
+) -> DeviceState waits {
+    refresh_device(mut owner.device, read)
+}
+
+pub fn prime_playback[R](mut owner: Owner[R], pcm: Bytes) -> Result[u64, Error] noalloc {
+    if registration_state(owner) != Stopped || option.is_some(owner.registration) {
+        return Error(InvalidState)
+    }
+    push_playback(mut owner.device, pcm)
+}
+
+pub fn token_number(token: RegistrationToken) -> u64 noalloc {
+    token.number
+}
+
+fn matches_registration[R](owner: Owner[R], token: RegistrationToken) -> bool noalloc {
+    token.owner == owner.identity
+        && token.number != 0
+        && token.number == owner.device.proc_id
+        && option.is_some(owner.registration)
+}
+
+fn usage_address(mode: DeviceMode, object: u32) -> Property noalloc {
+    property(
+        object,
+        STREAM_USAGE,
+        if mode == Capture {
+            OUTPUT
+        } else {
+            INPUT
+        },
+    )
+}
+
+fn stream_usage(mode: DeviceMode, route: Route, token: u64) -> (Property, Bytes) {
+    let mut usage: Bytes = list.with_capacity(12 + route.other_streams * 4)
+    list.put_word_le(mut usage, token)
+    let count: u32 = int.narrow(route.other_streams)
+    list.put_word_le(mut usage, count)
+    list.fill(mut usage, route.other_streams * 4, 0)
+    (usage_address(mode, route.object), take usage)
+}
+
+pub fn validate_usage[R](
+    owner: Owner[R],
+    token: RegistrationToken,
+    address: Property,
+    usage: Bytes,
+) -> Result[(), Error] noalloc {
+    if !matches_registration(owner, token) {
+        return Error(InvalidState)
+    }
+    let Some(route) = owner.device.route else {
+        return Error(InvalidState)
+    }
+    if route.other_streams == 0
+        || address != usage_address(owner.device.mode, route.object)
+        || list.len(usage) != 12 + route.other_streams * 4
+        || list.word_le(usage, 0) != token.number {
+        return Error(BadProperty)
+    }
+    let count: u32 = list.word_le(usage, 8)
+    if int.widen(count) != route.other_streams {
+        return Error(BadProperty)
+    }
+    for i in 12u64 .. list.len(usage) {
+        if usage[i] != 0 {
+            return Error(BadProperty)
+        }
+    }
+    Ok(())
+}
+
+fn checked_status(status: i32) -> Result[(), Error] noalloc {
+    if status != 0 {
+        Error(BackendError(status))
+    } else {
+        Ok(())
+    }
+}
+
+fn transferred(status: i32, limit: u64) -> Result[u64, Error] noalloc {
+    if status < 0 {
+        return Error(BackendError(status))
+    }
+    let nonnegative: u32 = int.narrow(status)
+    let frames: u64 = int.widen(nonnegative)
+    if frames > limit {
+        return Error(BadProperty)
+    }
+    Ok(frames)
+}
+
+fn take_prime(mut dev: Device) -> Result[Bytes, Error] {
+    let Some(take port) = replace(mut dev.session.callback, None) else {
+        return Error(InvalidState)
+    }
+    if dev.mode == Capture {
+        return Ok(list.new())
+    }
+    let ReaderEnd(rx) = port.pcm else {
+        return Error(InvalidState)
+    }
+    let n = channel.depth(rx)
+    let mut pcm: Bytes = list.with_capacity(n * 8)
+    for _ in 0u64 .. n {
+        let Ok(frame) = channel.try_receive(rx) else {
+            return Error(InvalidState)
+        }
+        list.put_word_le(mut pcm, frame.left)
+        list.put_word_le(mut pcm, frame.right)
+    }
+    Ok(take pcm)
+}
+
+fn enable[R](
+    mut owner: Owner[R],
+    token: RegistrationToken,
+    route: Route,
+    control: scoped fn(R, Command) -> i32 waits,
+    push: scoped fn(R, Bytes) -> i32,
+) -> Result[(), Error] waits {
+    if !matches_registration(owner, token) {
+        return Error(InvalidState)
+    }
+    let Some(r) = owner.registration else {
+        return Error(InvalidState)
+    }
+    if route.other_streams > 0 {
+        let (p, take data) = stream_usage(owner.device.mode, route, token.number)
+        validate_usage(owner, token, p, data)?
+        checked_status(control(r, SetUsage(p, take data)))?
+    }
+    let pcm = take_prime(mut owner.device)?
+    let count = list.len(pcm) / 8
+    if count > 0 && transferred(push(r, pcm), count)? != count {
+        return Error(BadProperty)
+    }
+    checked_status(control(r, StartIO))?
+    owner.device.started = true
+    owner.device.state = Running
+    Ok(())
+}
+
+pub fn start_registered[R](
+    mut owner: Owner[R],
+    read: scoped fn(Property) -> Result[Bytes, Error] waits,
+    create_io: scoped fn(Setup) -> Result[R, Error] waits,
+    control: scoped fn(R, Command) -> i32 waits,
+    push: scoped fn(R, Bytes) -> i32,
+    release_io: scoped fn(take R) waits,
+) -> Result[RegistrationToken, Error] waits {
+    if option.is_some(owner.registration) || owner.serial == int.U64_MAX {
+        return Error(InvalidState)
+    }
+    let route = select_route(mut owner.device, read)?
+    owner.serial += 1
+    let token = RegistrationToken(owner: owner.identity, number: owner.serial)
+    let mut widths: List[u32] = list.with_capacity(route.shape.count)
+    for i in 0u64 .. route.shape.count {
+        list.push(mut widths, route.shape.widths[i])
+    }
+    let plan = Setup(
+        token: token,
+        object: route.object,
+        direction: if owner.device.mode == Capture {
+            0
+        } else {
+            1
+        },
+        rate: int.narrow(route.rate),
+        widths: take widths,
+        capacity: owner.device.capacity,
+    )
+    owner.registration = Some(create_io(plan)?)
+    owner.device.proc_id = token.number
+    match enable(mut owner, token, route, control, push) {
+        Ok(()) => Ok(token),
+        Error(e) => {
+            stop_registered(mut owner, control, release_io)?
+            Error(e)
+        },
+    }
+}
+
+fn quiesce[R](
+    mut owner: Owner[R],
+    control: scoped fn(R, Command) -> i32 waits,
+    release_io: scoped fn(take R) waits,
+) -> Result[(), Error] waits {
+    let Some(r) = owner.registration else {
+        return Ok(())
+    }
+    invalidate(mut owner.device)
+    if owner.device.started {
+        checked_status(control(r, StopIO))?
+        owner.device.started = false
+    }
+    checked_status(control(r, DestroyIO))?
+    let Some(take retired) = replace(mut owner.registration, None) else {
+        return Error(InvalidState)
+    }
+    owner.device.proc_id = 0
+    release_io(take retired)
+    Ok(())
+}
+
+pub fn stop_registered[R](
+    mut owner: Owner[R],
+    control: scoped fn(R, Command) -> i32 waits,
+    release_io: scoped fn(take R) waits,
+) -> Result[(), Error] waits {
+    quiesce(mut owner, control, release_io)?
+    owner.device.session = session(owner.device.mode, owner.device.capacity)
+    owner.device.state = Stopped
+    owner.device.route = None
+    owner.device.uid = ""
+    Ok(())
+}
+
+pub fn close_registered[R](
+    take owner: Owner[R],
+    control: scoped fn(R, Command) -> i32 waits,
+    release_io: scoped fn(take R) waits,
+) -> Result[(), (Error, Owner[R])] waits {
+    let mut held = take owner
+    match quiesce(mut held, control, release_io) {
+        Ok(()) => Ok(()),
+        Error(e) => Error((e, take held)),
+    }
+}
+
+fn live[R](owner: Owner[R], token: RegistrationToken) -> bool noalloc {
+    matches_registration(owner, token) && registration_state(owner) == Running
+}
+
+pub fn push_registered[R](
+    mut owner: Owner[R],
+    token: RegistrationToken,
+    pcm: Bytes,
+    push: scoped fn(R, Bytes) -> i32,
+) -> Result[u64, Error] {
+    if !live(owner, token) {
+        return Error(InvalidState)
+    }
+    if owner.device.mode != Playback || list.len(pcm) % 8 != 0 {
+        return Error(BadArg)
+    }
+    let Some(r) = owner.registration else {
+        return Error(InvalidState)
+    }
+    let count = transferred(push(r, pcm), list.len(pcm) / 8)
+    if result.is_err(count) {
+        invalidate(mut owner.device)
+    }
+    count
+}
+
+pub fn pull_registered[R](
+    mut owner: Owner[R],
+    token: RegistrationToken,
+    mut pcm: Bytes,
+    pull: scoped fn(R, mut Bytes) -> i32,
+) -> Result[u64, Error] {
+    if !live(owner, token) {
+        return Error(InvalidState)
+    }
+    if owner.device.mode != Capture || list.len(pcm) % 4 != 0 {
+        return Error(BadArg)
+    }
+    let Some(r) = owner.registration else {
+        return Error(InvalidState)
+    }
+    let n = list.len(pcm) / 4
+    let count = transferred(pull(r, mut pcm), n)
+    if result.is_err(count) {
+        invalidate(mut owner.device)
+    }
+    count
+}
+
+pub fn registered_stats_into[R](
+    mut owner: Owner[R],
+    token: RegistrationToken,
+    mut buf: Bytes,
+    stats: scoped fn(R, mut Bytes) -> Result[DeviceState, Error],
+) -> Result[DeviceStats, Error] {
+    if !live(owner, token) {
+        return Error(InvalidState)
+    }
+    if list.len(buf) != 40 {
+        return Error(BadArg)
+    }
+    let Some(r) = owner.registration else {
+        return Error(InvalidState)
+    }
+    match stats(r, mut buf) {
+        Ok(Running) => {},
+        Ok(Lost) => invalidate(mut owner.device),
+        Ok(Stopped) => {
+            invalidate(mut owner.device)
+            return Error(InvalidState)
+        },
+        Error(e) => {
+            invalidate(mut owner.device)
+            return Error(e)
+        },
+    }
+    let prior = owner.device.session.stats.playback_overruns
+    if list.len(buf) != 40 || list.word_le(buf, 0) > int.U64_MAX - prior {
+        invalidate(mut owner.device)
+        return Error(BadProperty)
+    }
+    let s = DeviceStats(
+        playback_overruns: list.word_le(buf, 0) + prior,
+        playback_underruns: list.word_le(buf, 8),
+        capture_overruns: list.word_le(buf, 16),
+        capture_underruns: list.word_le(buf, 24),
+        callback_frames_total: list.word_le(buf, 32),
+    )
+    write_stats(s, mut buf)
+}

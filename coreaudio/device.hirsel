@@ -163,8 +163,8 @@ fn invalidate(mut dev: Device) noalloc {
 
 fn detach(
     mut dev: Device,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] {
+    control: scoped fn(take Control) -> Result[u64, Error] waits,
+) -> Result[(), Error] waits {
     if dev.proc_id == 0 {
         return Ok(())
     }
@@ -182,8 +182,8 @@ fn detach(
 
 pub fn stop_device(
     mut dev: Device,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] {
+    control: scoped fn(take Control) -> Result[u64, Error] waits,
+) -> Result[(), Error] waits {
     detach(mut dev, control)?
     dev.session = session(dev.mode, dev.capacity)
     dev.state = Stopped
@@ -192,8 +192,8 @@ pub fn stop_device(
 
 pub fn close_device(
     take dev: Device,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), (Error, Device)] {
+    control: scoped fn(take Control) -> Result[u64, Error] waits,
+) -> Result[(), (Error, Device)] waits {
     let mut owned = take dev
     match detach(mut owned, control) {
         Ok(()) => Ok(()),
@@ -204,8 +204,8 @@ pub fn close_device(
 fn attach(
     mut dev: Device,
     route: Route,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] {
+    control: scoped fn(take Control) -> Result[u64, Error] waits,
+) -> Result[(), Error] waits {
     let Some(take port) = replace(mut dev.session.callback, None) else {
         return Error(InvalidState)
     }
@@ -224,17 +224,7 @@ fn attach(
         return Error(BadProperty)
     }
     if route.other_streams > 0 {
-        let opposite = if dev.mode == Playback {
-            INPUT
-        } else {
-            OUTPUT
-        }
-        let mut usage: Bytes = list.with_capacity(12 + route.other_streams * 4)
-        list.put_word_le(mut usage, dev.proc_id)
-        let count: u32 = int.narrow(route.other_streams)
-        list.put_word_le(mut usage, count)
-        list.fill(mut usage, route.other_streams * 4, 0)
-        let addr = property(route.object, STREAM_USAGE, opposite)
+        let (addr, take usage) = stream_usage(dev.mode, route, dev.proc_id)
         let _ = control(SetPropertyData(addr, take usage))?
     }
     let _ = control(Start(route.object, dev.proc_id))?
@@ -243,11 +233,10 @@ fn attach(
     Ok(())
 }
 
-pub fn start_device(
+fn select_route(
     mut dev: Device,
-    read: scoped fn(Property) -> Result[Bytes, Error],
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] {
+    read: scoped fn(Property) -> Result[Bytes, Error] waits,
+) -> Result[Route, Error] waits {
     if device_state(dev) != Stopped {
         return Error(InvalidState)
     }
@@ -257,6 +246,15 @@ pub fn start_device(
     dev.route = Some(route)
     let DeviceInfo(id: take uid, ..) = take endpoint
     dev.uid = take uid
+    Ok(route)
+}
+
+pub fn start_device(
+    mut dev: Device,
+    read: scoped fn(Property) -> Result[Bytes, Error] waits,
+    control: scoped fn(take Control) -> Result[u64, Error] waits,
+) -> Result[(), Error] waits {
+    let route = select_route(mut dev, read)?
     match attach(mut dev, route, control) {
         Ok(()) => Ok(()),
         Error(e) => {
@@ -268,8 +266,8 @@ pub fn start_device(
 
 fn current_route(
     dev: Device,
-    read: scoped fn(Property) -> Result[Bytes, Error],
-) -> Result[bool, Error] {
+    read: scoped fn(Property) -> Result[Bytes, Error] waits,
+) -> Result[bool, Error] waits {
     let endpoint = resolve(dev.mode, dev.target, read)?
     if endpoint.id != dev.uid || endpoint.object != dev.object {
         return Ok(false)
@@ -280,8 +278,8 @@ fn current_route(
 
 pub fn refresh_device(
     mut dev: Device,
-    read: scoped fn(Property) -> Result[Bytes, Error],
-) -> DeviceState {
+    read: scoped fn(Property) -> Result[Bytes, Error] waits,
+) -> DeviceState waits {
     if device_state(dev) == Running {
         if current_route(dev, read) != Ok(true) {
             invalidate(mut dev)
@@ -348,15 +346,18 @@ pub fn device_stats(dev: Device) -> DeviceStats noalloc {
     stats
 }
 
-pub fn device_stats_into(dev: Device, mut buf: Bytes) -> Result[DeviceStats, Error] noalloc {
+fn write_stats(s: DeviceStats, mut buf: Bytes) -> Result[DeviceStats, Error] noalloc {
     if list.len(buf) < 40 {
         return Error(BadArg)
     }
-    let s = device_stats(dev)
     list.set_word_le(mut buf, 0, s.playback_overruns)
     list.set_word_le(mut buf, 8, s.playback_underruns)
     list.set_word_le(mut buf, 16, s.capture_overruns)
     list.set_word_le(mut buf, 24, s.capture_underruns)
     list.set_word_le(mut buf, 32, s.callback_frames_total)
     Ok(s)
+}
+
+pub fn device_stats_into(dev: Device, mut buf: Bytes) -> Result[DeviceStats, Error] noalloc {
+    write_stats(device_stats(dev), mut buf)
 }
