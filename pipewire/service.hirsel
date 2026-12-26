@@ -1,0 +1,56 @@
+pub fn accept(
+    f: Foreign[pipewire.StreamService],
+    s: foreign.Ptr[pipewire.StreamKind],
+    epoch: u64,
+    sequence: u64,
+    running: u32,
+) -> i32
+
+pub fn stream_connect(
+    f: Foreign[pipewire.StreamService],
+    s: foreign.Ptr[pipewire.StreamKind],
+    target_id: u32,
+    flags: u32,
+    param: Bytes,
+) -> i32 waits
+
+pub fn event(
+    f: Foreign[pipewire.StreamService],
+    s: foreign.Ptr[pipewire.StreamKind],
+    mut header: List[u64],
+    mut pod: Bytes,
+) -> i32
+
+pub fn stream_new(
+    f: Foreign[pipewire.StreamService],
+    epoch: u64,
+    direction: u32,
+    capacity: u64,
+    props: Bytes,
+    mut status: List[i32],
+) -> Option[foreign.Ptr[pipewire.StreamKind]] waits
+
+pub fn pull(
+    f: Foreign[pipewire.StreamService],
+    s: foreign.Ptr[pipewire.StreamKind],
+    mut pcm: Bytes,
+) -> i32
+
+pub fn push(
+    f: Foreign[pipewire.StreamService],
+    s: foreign.Ptr[pipewire.StreamKind],
+    pcm: Bytes,
+) -> i32
+
+pub fn stream_release(
+    f: Foreign[pipewire.StreamService],
+    take s: foreign.Ptr[pipewire.StreamKind],
+) waits
+
+pub fn stats(
+    f: Foreign[pipewire.StreamService],
+    s: foreign.Ptr[pipewire.StreamKind],
+    mut out: Bytes,
+) -> i32
+
+pub fn stop(f: Foreign[pipewire.StreamService], s: foreign.Ptr[pipewire.StreamKind]) -> i32 waits

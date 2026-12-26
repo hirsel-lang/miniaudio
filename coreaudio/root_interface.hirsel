@@ -1,0 +1,3 @@
+pub type HalService = miniaudio.Audio
+
+pub type Registration = miniaudio.DeviceHandle

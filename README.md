@@ -11,8 +11,10 @@ See the [prepared graph example](sound/README.md#prepared-stereo-graphs), [nativ
 The root package uses the Hirsel **System** provider on x86-64 Linux
 (PipeWire 0.3.65+) and Apple Silicon macOS (CoreAudio and CoreFoundation).
 It contains no native archive. Use a toolchain with System foreign linking.
-The separate [PipeWire](pipewire/README.md) and [HAL](coreaudio/README.md)
-manifests still exercise their virtual protocols without the live bindings.
+The [PipeWire](pipewire/README.md) and [HAL](coreaudio/README.md) workspace
+members also expose the live services independently, each with its own
+Foreign grant. Their virtual protocols and injected owner tests need no
+native registration.
 
 Use dependency authority `[Clock, Foreign, Net]` and grant `Clock` and
 `Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio`. Linux discovery also needs

@@ -10,12 +10,51 @@ pkg_v1.Package(
         ("device.hirsel", "coreaudio"),
         ("owner.hirsel", "coreaudio"),
         ("pcm.hirsel", "coreaudio"),
+        ("interface.hirsel", "coreaudio"),
+        ("live.hirsel", "coreaudio"),
+        ("service.hirsel", "service"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    foreign: Some([
+        ("service", System(
+            symbols: "hhal_",
+            thread: Some(Any),
+            targets: [
+                SystemTarget(
+                    target: "aarch64-apple-darwin",
+                    system: ["CoreAudio", "CoreFoundation"],
+                    bindings: [
+                        ("create_io", "CoreAudio.AudioDeviceCreateIOProcID"),
+                        ("destroy_io", "CoreAudio.AudioDeviceDestroyIOProcID"),
+                        ("start_io", "CoreAudio.AudioDeviceStart"),
+                        ("stop_io", "CoreAudio.AudioDeviceStop"),
+                        ("property_get", "CoreAudio.AudioObjectGetPropertyData"),
+                        ("text_get", "CoreAudio.AudioObjectGetPropertyData.text"),
+                        ("property_size", "CoreAudio.AudioObjectGetPropertyDataSize"),
+                        ("set_usage", "CoreAudio.AudioObjectSetPropertyData.usage"),
+                        ("pull", "CoreAudio.pcm.pull"),
+                        ("push", "CoreAudio.pcm.push"),
+                        ("stream_release", "CoreAudio.pcm.release"),
+                        ("stats", "CoreAudio.pcm.stats"),
+                        ("release_text", "CoreFoundation.CFRelease"),
+                        ("text_utf8", "CoreFoundation.CFStringGetCString.utf8"),
+                    ],
+                ),
+            ],
+        )),
+    ]),
     tests: Some(Tests(
         sources: [("tests.hirsel", "tests"), ("owner_tests.hirsel", "tests")],
         root_limit: Some(67108864),
         grants: [],
-        runs: [],
+        runs: [
+            ("hirsel.ai/coreaudio@1/tests/live_playback", TestRun(
+                group: Some("live"),
+                grant_change: Some(ReplaceNonDir([
+                    Clock,
+                    Foreign("hirsel.ai/coreaudio@1/coreaudio/HalService"),
+                ])),
+            )),
+        ],
     )),
 )

@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["sound", "synthmark", "sound_output"],
+    members: ["pipewire", "coreaudio", "sound", "synthmark", "sound_output"],
     root_package: Some(Package(
         name: "hirsel.ai/miniaudio",
         version: "1.2.1",
@@ -11,11 +11,13 @@ pkg_v1.Workspace(
         charge: ChargeV1,
         sources: [
             ("miniaudio.hirsel", "miniaudio"),
+            ("pipewire/root_interface.hirsel", "pipewire"),
             ("pipewire/live.hirsel", "pipewire"),
             ("pipewire/registry.hirsel", "pipewire"),
             ("pipewire/spa.hirsel", "pipewire"),
             ("pipewire/device.hirsel", "pipewire"),
             ("pipewire/stream.hirsel", "pipewire"),
+            ("coreaudio/root_interface.hirsel", "coreaudio"),
             ("coreaudio/live.hirsel", "coreaudio"),
             ("coreaudio/hal.hirsel", "coreaudio"),
             ("coreaudio/device.hirsel", "coreaudio"),

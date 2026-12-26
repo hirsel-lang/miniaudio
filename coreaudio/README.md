@@ -1,21 +1,41 @@
 # CoreAudio HAL for Hirsel
 
-`hirsel.ai/coreaudio@1` provides HAL negotiation, a registration owner and a
-virtual device. It depends only on the toolchain. The [root package](../README.md) includes the [live adapter](live.hirsel)
-and binds the Darwin System provider and generated native IOProc. The virtual IOProc
+`hirsel.ai/coreaudio@1` provides live HAL sessions, an injected registration owner
+and a virtual device. It shares the [live adapter](live.hirsel) with the
+[root package](../README.md). The Darwin System provider generates the native IOProc. The virtual IOProc
 runs exclusively in Hirsel tests and simulations. Never call Hirsel or touch a
 Hirsel value, loan, channel, Latest or runtime state on the HAL callback thread.
 
-## Run the virtual differential
+## Live output on Apple Silicon
 
-The parent workspace has a separate member list. From the repository root,
-copy this standalone package outside the workspace.
+Use Git directory `coreaudio`, dependency authority `[Foreign]` and grant
+`Foreign=hirsel.ai/coreaudio@1/coreaudio/HalService`. Keep the session on one owner task.
+
+```hirsel
+let devices = coreaudio.enumerate_live(service, Playback, 64)?
+let mut out = coreaudio.open_device_on(Playback, SystemDefault, 2, 8192)?
+let primed = coreaudio.push_playback(mut out, first_block)?
+let mut live = coreaudio.open_live(service, take out)?
+let stats = coreaudio.live_stats_into(mut live, mut scratch)?
+coreaudio.stop_live(mut live)?
+coreaudio.close_live(take live)
+```
+
+Use a 40-byte stats buffer. Call `push_live` for playback or `pull_live` for a
+separate mono capture session. On a route notification call `service_live`.
+Use `reopen_live(mut live)?` to replace the registration on the selected route.
+The grouped test below uses the default output and submits silence. It
+requires callbacks to consume frames before and after reopening. Run from
+the repository root on a Mac with a connected output.
 
 ```sh
-mkdir -p "$HOME/.cache/hirsel-scratch"
-work=$(mktemp -d "$HOME/.cache/hirsel-scratch/coreaudio.XXXXXXXX")
-cp -R coreaudio "$work/"
-hirsel test "$work/coreaudio" --all --exact hirsel.ai/coreaudio@1/tests/hal_loopback
+hirsel test coreaudio --all --exact hirsel.ai/coreaudio@1/tests/live_playback --grant Clock --grant Foreign=hirsel.ai/coreaudio@1/coreaudio/HalService
+```
+
+## Run the virtual differential
+
+```sh
+hirsel test coreaudio --all --exact hirsel.ai/coreaudio@1/tests/hal_loopback
 ```
 
 Independent frame histories and ramps check PCM order, silence, loss and rate

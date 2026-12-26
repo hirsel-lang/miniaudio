@@ -1,8 +1,13 @@
 resource type Registration: send {
-    f: Foreign[miniaudio.Audio],
-    p: foreign.Ptr[miniaudio.DeviceHandle],
+    f: Foreign[StreamService],
+    p: foreign.Ptr[StreamKind],
+    release: fn(Foreign[StreamService], take foreign.Ptr[StreamKind]) waits,
 } drop(r) {
-    service.stream_release(r.f, r.p)
+    (r.release)(r.f, r.p)
+}
+
+fn free_stream(f: Foreign[StreamService], take p: foreign.Ptr[StreamKind]) waits {
+    service.stream_release(f, p)
 }
 
 pub opaque type LiveSession: send {
@@ -11,7 +16,7 @@ pub opaque type LiveSession: send {
 }
 
 fn register(
-    f: Foreign[miniaudio.Audio],
+    f: Foreign[StreamService],
     epoch: u64,
     direction: u32,
     capacity: u64,
@@ -25,9 +30,9 @@ fn register(
         service.stream_release(f, p)
         return Error(status(code[0]))
     }
-    match Registration(f: f, p: p) {
+    match Registration(f: f, p: p, release: free_stream) {
         Ok(take r) => Ok(take r),
-        Error((_, (grant, handle))) => {
+        Error((_, (grant, handle, _))) => {
             service.stream_release(grant, handle)
             Error(Limit)
         },
@@ -63,7 +68,7 @@ fn stop(mut r: Registration) -> i32 waits {
 }
 
 fn start_live(
-    f: Foreign[miniaudio.Audio],
+    f: Foreign[StreamService],
     take dev: Device,
     devices: Inventory,
 ) -> Result[Stream[Registration], Error] waits {
@@ -82,7 +87,7 @@ fn start_live(
 }
 
 pub fn open_live(
-    f: Foreign[miniaudio.Audio],
+    f: Foreign[StreamService],
     take dev: Device,
     devices: Inventory,
 ) -> Result[LiveSession, Error] waits {
@@ -148,4 +153,9 @@ pub fn reopen_live(mut s: LiveSession, devices: Inventory) -> Result[(), Error] 
 
 pub fn close_live(take s: LiveSession) waits {
     let _ = take s
+}
+
+pub fn reclaim_live(take s: LiveSession) -> Result[Device, Error] waits {
+    let LiveSession(stream: take stream, ..) = take s
+    reclaim_device(take stream)
 }

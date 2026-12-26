@@ -1,0 +1,87 @@
+pub fn create_io(
+    f: Foreign[coreaudio.HalService],
+    object: u32,
+    direction: u32,
+    rate: u32,
+    widths: List[u32],
+    capacity: u64,
+    mut status: List[i32],
+) -> Option[foreign.Ptr[coreaudio.Registration]] waits
+
+pub fn destroy_io(
+    f: Foreign[coreaudio.HalService],
+    r: foreign.Ptr[coreaudio.Registration],
+) -> i32 waits
+
+pub fn start_io(
+    f: Foreign[coreaudio.HalService],
+    r: foreign.Ptr[coreaudio.Registration],
+) -> i32 waits
+
+pub fn stop_io(
+    f: Foreign[coreaudio.HalService],
+    r: foreign.Ptr[coreaudio.Registration],
+) -> i32 waits
+
+pub fn property_get(
+    f: Foreign[coreaudio.HalService],
+    object: u32,
+    addr: List[u32],
+    mut size: List[u32],
+    mut out: Bytes,
+) -> i32 waits
+
+pub fn text_get(
+    f: Foreign[coreaudio.HalService],
+    object: u32,
+    addr: List[u32],
+    mut status: List[i32],
+) -> Option[foreign.Ptr[coreaudio.CFText]] waits
+
+pub fn property_size(
+    f: Foreign[coreaudio.HalService],
+    object: u32,
+    addr: List[u32],
+    mut size: List[u32],
+) -> i32 waits
+
+pub fn set_usage(
+    f: Foreign[coreaudio.HalService],
+    r: foreign.Ptr[coreaudio.Registration],
+    addr: List[u32],
+    usage: Bytes,
+) -> i32 waits
+
+pub fn pull(
+    f: Foreign[coreaudio.HalService],
+    r: foreign.Ptr[coreaudio.Registration],
+    mut pcm: Bytes,
+) -> i32
+
+pub fn push(
+    f: Foreign[coreaudio.HalService],
+    r: foreign.Ptr[coreaudio.Registration],
+    pcm: Bytes,
+) -> i32
+
+pub fn stream_release(
+    f: Foreign[coreaudio.HalService],
+    take r: foreign.Ptr[coreaudio.Registration],
+) waits
+
+pub fn stats(
+    f: Foreign[coreaudio.HalService],
+    r: foreign.Ptr[coreaudio.Registration],
+    mut out: Bytes,
+) -> i32
+
+pub fn release_text(
+    f: Foreign[coreaudio.HalService],
+    take text: foreign.Ptr[coreaudio.CFText],
+) waits
+
+pub fn text_utf8(
+    f: Foreign[coreaudio.HalService],
+    text: foreign.Ptr[coreaudio.CFText],
+    mut out: Bytes,
+) -> u8 waits

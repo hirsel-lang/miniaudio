@@ -667,3 +667,36 @@ fn hal_loopback() -> Result[(), coreaudio.Error] waits {
     close(take wrong, mut b)
     Ok(())
 }
+
+@test
+fn live_playback(f: Foreign[coreaudio.HalService], c: Clock) -> Result[(), coreaudio.Error] waits {
+    let nodes = coreaudio.enumerate_live(f, Playback, 64)?
+    assert(nodes.total_found > 0)
+    let mut d = coreaudio.open_device_on(Playback, SystemDefault, 2, 8192)?
+    let silence = list.filled(8192, 0u8)
+    assert(coreaudio.push_playback(mut d, silence)? == 1024)
+    let mut live = coreaudio.open_live(f, take d)?
+    let mut raw = list.filled(40, 0u8)
+    for epoch in 0u64 .. 2 {
+        if epoch == 1 {
+            coreaudio.reopen_live(mut live)?
+            assert(coreaudio.push_live(mut live, silence)? == 1024)
+        }
+        let deadline = host.mono_ns(c) + 2000000000
+        loop {
+            let stats = coreaudio.live_stats_into(mut live, mut raw)?
+            if stats.callback_frames_total > stats.playback_underruns {
+                assert(stats.playback_overruns == 0 && coreaudio.live_state(live) == Running)
+                break
+            }
+            if host.mono_ns(c) >= deadline {
+                fail("no playback callbacks")
+            }
+            std.clock.sleep_ns(c, 5000000)
+        }
+    }
+    coreaudio.stop_live(mut live)?
+    assert(coreaudio.live_state(live) == Stopped)
+    coreaudio.close_live(take live)
+    Ok(())
+}

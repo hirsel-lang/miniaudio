@@ -1,26 +1,32 @@
 pub opaque type CFText {}
 
-resource type TextRef {
-    f: Foreign[miniaudio.Audio],
-    p: foreign.Ptr[CFText],
-} drop(t) {
-    service.release_text(t.f, t.p)
+resource type Owned[K]: send {
+    f: Foreign[HalService],
+    p: foreign.Ptr[K],
+    release: fn(Foreign[HalService], take foreign.Ptr[K]) waits,
+} drop(r) {
+    (r.release)(r.f, r.p)
 }
 
-resource type RegisteredIO: send {
-    f: Foreign[miniaudio.Audio],
-    p: foreign.Ptr[miniaudio.DeviceHandle],
-} drop(r) {
-    service.stream_release(r.f, r.p)
+type TextRef = Owned[CFText]
+
+type RegisteredIO = Owned[Registration]
+
+fn free_text(f: Foreign[HalService], take p: foreign.Ptr[CFText]) waits {
+    service.release_text(f, p)
+}
+
+fn free_io(f: Foreign[HalService], take p: foreign.Ptr[Registration]) waits {
+    service.stream_release(f, p)
 }
 
 pub opaque type LiveSession: send {
-    f: Foreign[miniaudio.Audio],
+    f: Foreign[HalService],
     owner: Owner[RegisteredIO],
     token: RegistrationToken,
 }
 
-fn get_text(f: Foreign[miniaudio.Audio], p: Property) -> Result[TextRef, Error] waits {
+fn get_text(f: Foreign[HalService], p: Property) -> Result[TextRef, Error] waits {
     let mut code: List[i32] = [0]
     let Some(ref) = service.text_get(f, p.object, address_words(p), mut code) else {
         checked_status(code[0])?
@@ -30,9 +36,9 @@ fn get_text(f: Foreign[miniaudio.Audio], p: Property) -> Result[TextRef, Error] 
         service.release_text(f, ref)
         return Error(BackendError(code[0]))
     }
-    match TextRef(f: f, p: ref) {
+    match Owned(f: f, p: ref, release: free_text) {
         Ok(take t) => Ok(take t),
-        Error((_, (grant, raw))) => {
+        Error((_, (grant, raw, _))) => {
             service.release_text(grant, raw)
             Error(InvalidState)
         },
@@ -44,11 +50,11 @@ fn utf8(t: TextRef, mut out: Bytes) -> u8 waits {
 }
 
 fn release_text(take t: TextRef) waits {
-    let TextRef(f: f, p: p) = take t
-    service.release_text(f, p)
+    let Owned(f: f, p: p, ..) = take t
+    free_text(f, p)
 }
 
-fn read_live(f: Foreign[miniaudio.Audio], address: Property) -> Result[Bytes, Error] waits {
+fn read_live(f: Foreign[HalService], address: Property) -> Result[Bytes, Error] waits {
     read_property(
         address,
         scoped fn(op: PropertyCall, mut out: Bytes) -> Result[u64, Error] waits {
@@ -73,7 +79,7 @@ fn read_live(f: Foreign[miniaudio.Audio], address: Property) -> Result[Bytes, Er
 }
 
 pub fn enumerate_live(
-    f: Foreign[miniaudio.Audio],
+    f: Foreign[HalService],
     mode: DeviceMode,
     limit: u64,
 ) -> Result[DeviceList, Error] waits {
@@ -86,7 +92,7 @@ pub fn enumerate_live(
     )
 }
 
-fn create(f: Foreign[miniaudio.Audio], plan: Setup) -> Result[RegisteredIO, Error] waits {
+fn create(f: Foreign[HalService], plan: Setup) -> Result[RegisteredIO, Error] waits {
     let mut code: List[i32] = [0]
     let Some(
         p,
@@ -106,9 +112,9 @@ fn create(f: Foreign[miniaudio.Audio], plan: Setup) -> Result[RegisteredIO, Erro
         service.stream_release(f, p)
         return Error(BackendError(code[0]))
     }
-    match RegisteredIO(f: f, p: p) {
+    match Owned(f: f, p: p, release: free_io) {
         Ok(take r) => Ok(take r),
-        Error((_, (grant, raw))) => {
+        Error((_, (grant, raw, _))) => {
             service.stream_release(grant, raw)
             Error(InvalidState)
         },
@@ -137,12 +143,12 @@ fn stats(r: RegisteredIO, mut out: Bytes) -> i32 {
 }
 
 fn release_io(take r: RegisteredIO) waits {
-    let RegisteredIO(f: f, p: p) = take r
-    service.stream_release(f, p)
+    let Owned(f: f, p: p, ..) = take r
+    free_io(f, p)
 }
 
 fn start_live(
-    f: Foreign[miniaudio.Audio],
+    f: Foreign[HalService],
     mut owner: Owner[RegisteredIO],
 ) -> Result[RegistrationToken, Error] waits {
     start_registered(
@@ -159,10 +165,7 @@ fn start_live(
     )
 }
 
-pub fn open_live(
-    f: Foreign[miniaudio.Audio],
-    take dev: Device,
-) -> Result[LiveSession, Error] waits {
+pub fn open_live(f: Foreign[HalService], take dev: Device) -> Result[LiveSession, Error] waits {
     let ready: Result[Owner[RegisteredIO], (Error, Device)] = handover(take dev)
     let mut owner = match take ready {
         Ok(take o) => take o,

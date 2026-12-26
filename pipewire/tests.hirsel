@@ -228,3 +228,44 @@ fn virtual_loopback(n: Net, c: Clock) -> Result[(), pipewire.Error] waits {
     }
     Ok(())
 }
+
+@test
+fn live_playback(
+    f: Foreign[pipewire.StreamService],
+    n: Net,
+    c: Clock,
+) -> Result[(), pipewire.Error] waits {
+    let nodes = pipewire.inventory(
+        n,
+        "virtual",
+        "pipewire-law",
+        At(c, host.mono_ns(c) + 3000000000),
+    )?
+    assert(nodes.playback.total_found == 1 && nodes.playback.devices[0].id == "law.out")
+    let mut d = pipewire.open_device_on(Playback, Id("law.out"), 8192)?
+    let silence = list.filled(8192, 0u8)
+    assert(pipewire.push_playback(mut d, silence)? == 1024)
+    let mut live = pipewire.open_live(f, take d, nodes)?
+    let mut raw = list.filled(40, 0u8)
+    let deadline = host.mono_ns(c) + 12000000000
+    loop {
+        let state = pipewire.service_live(mut live)?
+        let stats = pipewire.live_stats_into(mut live, mut raw)?
+        if state == Running && stats.callback_frames_total > 0 {
+            assert(stats.callback_frames_total > stats.playback_underruns)
+            assert(stats.playback_overruns == 0)
+            assert(pipewire.push_live(mut live, silence)? == 1024)
+            break
+        }
+        if host.mono_ns(c) >= deadline {
+            fail("no playback callbacks")
+        }
+        std.clock.sleep_ns(c, 5000000)
+    }
+    pipewire.stop_live(mut live)?
+    assert(pipewire.live_state(live) == Stopped)
+    let stopped = pipewire.reclaim_live(take live)?
+    assert(pipewire.device_state(stopped) == Stopped)
+    pipewire.close_device(take stopped)
+    Ok(())
+}

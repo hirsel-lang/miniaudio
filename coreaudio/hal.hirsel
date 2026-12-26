@@ -72,8 +72,6 @@ pub type Property: key {
     element: u32,
 }
 
-pub opaque type HalService {}
-
 pub type PropertyCall =
     AudioObjectGetPropertyDataSize(Property)
     | AudioObjectGetPropertyData(Property)

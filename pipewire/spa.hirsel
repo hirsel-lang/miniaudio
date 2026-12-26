@@ -12,6 +12,8 @@ const SPA_STRUCT: u32 = 14
 
 const SPA_OBJECT: u32 = 15
 
+const SPA_CHOICE: u32 = 19
+
 const OBJECT_FORMAT: u32 = 0x40003
 
 const ENUM_FORMAT: u32 = 3
@@ -123,6 +125,27 @@ pub fn enum_format(mode: DeviceMode) -> Bytes {
     b
 }
 
+fn fixed_value(b: Bytes, p: Pod) -> Result[Pod, Error] noalloc {
+    if p.kind != SPA_CHOICE {
+        return Ok(p)
+    }
+    if p.size < 16 || word(b, p.start) != 0 || word(b, p.start + 4) != 0 {
+        return Error(BadFormat)
+    }
+    let size: u64 = int.widen(word(b, p.start + 8))
+    let values = p.size - 16
+    if size == 0 || values == 0 || values % size != 0 {
+        return Error(BadFormat)
+    }
+    let start = p.start + 16
+    for i in size .. values {
+        if b[start + i] != b[start + i % size] {
+            return Error(BadFormat)
+        }
+    }
+    Ok(Pod(kind: word(b, p.start + 12), start: start, size: size))
+}
+
 fn matches_scalar(b: Bytes, p: Pod, kind: u32, n: u32) -> bool noalloc {
     p.kind == kind && p.size == 4 && word(b, p.start) == n
 }
@@ -148,7 +171,7 @@ fn check_format(mode: DeviceMode, b: Bytes) -> Result[(), Error] noalloc {
         || obj.size < 8
         || obj.size + 8 != list.len(b)
         || word(b, 8) != OBJECT_FORMAT
-        || word(b, 12) != FORMAT {
+        || (word(b, 12) != FORMAT && word(b, 12) != ENUM_FORMAT) {
         return Error(BadFormat)
     }
     at = 16
@@ -159,7 +182,16 @@ fn check_format(mode: DeviceMode, b: Bytes) -> Result[(), Error] noalloc {
         }
         let key = word(b, at)
         at += 8
-        let p = next_pod(b, mut at)?
+        let raw = next_pod(b, mut at)?
+        if key != MEDIA_TYPE
+            && key != MEDIA_SUBTYPE
+            && key != AUDIO_FORMAT
+            && key != AUDIO_RATE
+            && key != AUDIO_CHANNELS
+            && key != AUDIO_POSITION {
+            continue
+        }
+        let p = fixed_value(b, raw)?
         let (bit, valid) = match key {
             1 => (1u32, matches_scalar(b, p, SPA_ID, 1)),
             2 => (2u32, matches_scalar(b, p, SPA_ID, 1)),

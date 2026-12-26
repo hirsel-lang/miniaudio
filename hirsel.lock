@@ -1,6 +1,13 @@
 // hirsel.lock: written by hirsel; do not edit.
 pkg_v1.Lock(
     packages: [
+        ("hirsel.ai/coreaudio@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "coreaudio",
+            ),
+            edges: ["std@1"],
+        )),
         ("hirsel.ai/math3d@1", LockRow(
             kind: Published(
                 version: "1.1.2",
@@ -13,6 +20,13 @@ pkg_v1.Lock(
             kind: Member(
                 version: "1.2.1",
                 dir: ".",
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/pipewire@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "pipewire",
             ),
             edges: ["std@1"],
         )),
