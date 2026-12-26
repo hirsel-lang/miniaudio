@@ -27,6 +27,13 @@ If the selected socket is absent, discovery returns a context with no host
 audio and the null path remains usable. Denied access, malformed registry data
 and backend failures still return `Error`.
 
+The current System catalog exposes PipeWire PCM registration symbols only. It
+does not expose `pw_context`, `pw_core` or registry enumeration bindings, so a
+Linux process cannot derive `XDG_RUNTIME_DIR` inside the native service yet.
+The grouped unplug law therefore keeps a `/run/pipewire` root for its isolated
+daemon. Applications should bind their own runtime directory and pass its root
+label to `discover`.
+
 ```hirsel
 let ctx = miniaudio.discover(audio, clock, net, "pw", "pipewire-0")?
 let endpoints = miniaudio.list_playback_devices(ctx, 64)?
