@@ -1,0 +1,26 @@
+pkg_v1.Workspace(members: [], root_package: Some(Package(
+    name: "hirsel.ai/pipewire",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("PipeWire native registry, raw audio negotiation and bounded PCM queues."),
+    topics: Some(["audio", "linux", "pipewire"]),
+    charge: ChargeV1,
+    sources: [
+        ("registry.hirsel", "pipewire"),
+        ("spa.hirsel", "pipewire"),
+        ("device.hirsel", "pipewire"),
+    ],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(
+        sources: [("tests.hirsel", "tests")],
+        root_limit: Some(67108864),
+        grants: [
+            Clock,
+            Net(UnixRoot(label: "virtual", path: "/tmp/hirsel-pipewire-law")),
+            Net(UnixConnect(label: "virtual", path: "pipewire-law")),
+        ],
+        runs: [
+            ("hirsel.ai/pipewire@1/tests/virtual_loopback", TestRun(group: Some("pipewire"))),
+        ],
+    )),
+)))

@@ -1,0 +1,181 @@
+const SPA_NONE: u32 = 1
+
+const SPA_ID: u32 = 3
+
+const SPA_INT: u32 = 4
+
+const SPA_STRING: u32 = 8
+
+const SPA_ARRAY: u32 = 13
+
+const SPA_STRUCT: u32 = 14
+
+const SPA_OBJECT: u32 = 15
+
+const OBJECT_FORMAT: u32 = 0x40003
+
+const ENUM_FORMAT: u32 = 3
+
+const FORMAT: u32 = 4
+
+const F32_LE: u32 = 0x11b
+
+const MEDIA_TYPE: u32 = 1
+
+const MEDIA_SUBTYPE: u32 = 2
+
+const AUDIO_FORMAT: u32 = 0x10001
+
+const AUDIO_RATE: u32 = 0x10003
+
+const AUDIO_CHANNELS: u32 = 0x10004
+
+const AUDIO_POSITION: u32 = 0x10005
+
+fn word(b: Bytes, at: u64) -> u32 noalloc {
+    list.word_le(b, at)
+}
+
+fn put(mut b: Bytes, n: u32) {
+    list.put_word_le(mut b, n)
+}
+
+fn begin_pod(mut b: Bytes, kind: u32) -> u64 {
+    let at = list.len(b)
+    put(mut b, 0)
+    put(mut b, kind)
+    at
+}
+
+fn end_pod(mut b: Bytes, at: u64) {
+    let size: u32 = int.narrow(list.len(b) - at - 8)
+    list.set_word_le(mut b, at, size)
+    while list.len(b) % 8 != 0 {
+        list.push(mut b, 0)
+    }
+}
+
+fn scalar(mut b: Bytes, kind: u32, value: u32) {
+    put(mut b, 4)
+    put(mut b, kind)
+    put(mut b, value)
+    put(mut b, 0)
+}
+
+type Pod: plain {
+    kind: u32,
+    start: u64,
+    size: u64,
+}
+
+fn next_pod(b: Bytes, mut at: u64) -> Result[Pod, Error] noalloc {
+    if at > list.len(b) || list.len(b) - at < 8 {
+        return Error(Protocol)
+    }
+    let size: u64 = int.widen(word(b, at))
+    let padded = (size + 7) / 8 * 8
+    if padded > list.len(b) - at - 8 {
+        return Error(Protocol)
+    }
+    let pod = Pod(kind: word(b, at + 4), start: at + 8, size: size)
+    at += 8 + padded
+    Ok(pod)
+}
+
+fn property(mut b: Bytes, key: u32, kind: u32, value: u32) {
+    put(mut b, key)
+    put(mut b, 0)
+    scalar(mut b, kind, value)
+}
+
+fn channel_count(mode: DeviceMode) -> u32 noalloc {
+    if mode == Capture {
+        1
+    } else {
+        2
+    }
+}
+
+/// One 8-byte aligned SPA_PARAM_EnumFormat for pw_stream_connect.
+pub fn enum_format(mode: DeviceMode) -> Bytes {
+    let mut b: Bytes = list.with_capacity_aligned(168, 8)
+    let obj = begin_pod(mut b, SPA_OBJECT)
+    put(mut b, OBJECT_FORMAT)
+    put(mut b, ENUM_FORMAT)
+    property(mut b, MEDIA_TYPE, SPA_ID, 1)
+    property(mut b, MEDIA_SUBTYPE, SPA_ID, 1)
+    property(mut b, AUDIO_FORMAT, SPA_ID, F32_LE)
+    property(mut b, AUDIO_RATE, SPA_INT, int.narrow(SAMPLE_RATE))
+    property(mut b, AUDIO_CHANNELS, SPA_INT, channel_count(mode))
+    put(mut b, AUDIO_POSITION)
+    put(mut b, 0)
+    let positions = begin_pod(mut b, SPA_ARRAY)
+    put(mut b, 4)
+    put(mut b, SPA_ID)
+    if mode == Capture {
+        put(mut b, 2)
+    } else {
+        put(mut b, 3)
+        put(mut b, 4)
+    }
+    end_pod(mut b, positions)
+    end_pod(mut b, obj)
+    b
+}
+
+fn matches_scalar(b: Bytes, p: Pod, kind: u32, n: u32) -> bool noalloc {
+    p.kind == kind && p.size == 4 && word(b, p.start) == n
+}
+
+fn positions_match(b: Bytes, p: Pod, mode: DeviceMode) -> bool noalloc {
+    if p.kind != SPA_ARRAY
+        || p.size != 8 + 4 * (int.widen(channel_count(mode)) : u64)
+        || word(b, p.start) != 4
+        || word(b, p.start + 4) != SPA_ID {
+        return false
+    }
+    if mode == Capture {
+        word(b, p.start + 8) == 2
+    } else {
+        word(b, p.start + 8) == 3 && word(b, p.start + 12) == 4
+    }
+}
+
+fn check_format(mode: DeviceMode, b: Bytes) -> Result[(), Error] noalloc {
+    let mut at = 0u64
+    let obj = next_pod(b, mut at)?
+    if obj.kind != SPA_OBJECT
+        || obj.size < 8
+        || obj.size + 8 != list.len(b)
+        || word(b, 8) != OBJECT_FORMAT
+        || word(b, 12) != FORMAT {
+        return Error(BadFormat)
+    }
+    at = 16
+    let mut seen = 0u32
+    while at < list.len(b) {
+        if list.len(b) - at < 8 {
+            return Error(Protocol)
+        }
+        let key = word(b, at)
+        at += 8
+        let p = next_pod(b, mut at)?
+        let (bit, valid) = match key {
+            1 => (1u32, matches_scalar(b, p, SPA_ID, 1)),
+            2 => (2u32, matches_scalar(b, p, SPA_ID, 1)),
+            0x10001 => (4u32, matches_scalar(b, p, SPA_ID, F32_LE)),
+            0x10003 => (8u32, matches_scalar(b, p, SPA_INT, int.narrow(SAMPLE_RATE))),
+            0x10004 => (16u32, matches_scalar(b, p, SPA_INT, channel_count(mode))),
+            0x10005 => (32u32, positions_match(b, p, mode)),
+            _ => continue,
+        }
+        if !valid || seen & bit != 0 {
+            return Error(BadFormat)
+        }
+        seen |= bit
+    }
+    if seen != 63 {
+        return Error(BadFormat)
+    }
+    Ok(())
+}

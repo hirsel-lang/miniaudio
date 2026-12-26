@@ -1,0 +1,230 @@
+fn format_fixture(stereo: bool) -> Bytes {
+    let mut b: Bytes = list.new()
+    assert(std.hex.decode(mut b, b"a00000000f0000000300040003000000"))
+    assert(std.hex.decode(mut b, b"010000000000000004000000030000000100000000000000"))
+    assert(std.hex.decode(mut b, b"020000000000000004000000030000000100000000000000"))
+    assert(std.hex.decode(mut b, b"010001000000000004000000030000001b01000000000000"))
+    assert(std.hex.decode(mut b, b"0300010000000000040000000400000080bb000000000000"))
+    if stereo {
+        assert(std.hex.decode(mut b, b"040001000000000004000000040000000200000000000000"))
+        assert(std.hex.decode(
+            mut b,
+            b"0500010000000000100000000d00000004000000030000000300000004000000",
+        ))
+    } else {
+        assert(std.hex.decode(mut b, b"040001000000000004000000040000000100000000000000"))
+        assert(std.hex.decode(
+            mut b,
+            b"05000100000000000c0000000d00000004000000030000000200000000000000",
+        ))
+    }
+    b
+}
+
+fn negotiate(
+    mut d: pipewire.Device,
+    c: pipewire.Connection,
+    stereo: bool,
+    node: pipewire.DeviceInfo,
+) -> Result[(), pipewire.Error] {
+    assert(c.target_id == 0xffffffff && c.flags == 149)
+    assert(
+        c.direction
+            == (
+                if stereo {
+                    1u32
+                } else {
+                    0u32
+                }
+            ),
+    )
+    let mut serial = ""
+    string.push_uint(mut serial, node.serial, 10, 0, '0')
+    let mut selected = false
+    for (key, value) in c.properties {
+        if key == "target.object" {
+            assert(value == serial)
+            selected = true
+        }
+    }
+    assert(selected)
+    let mut param = format_fixture(stereo)
+    assert(c.param == param)
+    pipewire.stream_state(mut d, c.epoch, 3)?
+    assert(pipewire.device_state(d) == Connecting)
+    param[12] = 4
+    pipewire.format_changed(mut d, c.epoch, param)?
+    assert(pipewire.device_state(d) == Running)
+    Ok(())
+}
+
+fn differential(inventory: pipewire.Inventory, capacity: u64) -> Result[(), pipewire.Error] {
+    let mut out = pipewire.open_device_on(Playback, Id("law.out"), capacity)?
+    let mut mic = pipewire.open_device_on(Capture, SystemDefault, capacity)?
+    let mut playback: List[u64] = [0xbe1234563e234567]
+    assert(pipewire.push_playback(mut out, b"\x67\x45\x23\x3e\x56\x34\x12\xbe")? == 1)
+    let output = pipewire.start_device(mut out, inventory)?
+    let input = pipewire.start_device(mut mic, inventory)?
+    negotiate(mut out, output, true, inventory.playback.devices[0])?
+    negotiate(mut mic, input, false, inventory.capture.devices[0])?
+    let mut capture: List[u32] = list.new()
+    let mut sent = 0u64
+    let mut missed = 0u64
+    let mut rejected = 0u64
+    let mut dropped = 0u64
+    let mut short = 0u64
+    let mut clock = 0u64
+    let mut stats = list.filled(40, 0u8)
+    for step in 0u64 .. 257 {
+        let written = (step * 19 + 3) % 39
+        let mut pcm: Bytes = list.new()
+        let mut accepted = 0u64
+        for _ in 0u64 .. written {
+            sent += 1
+            let sample = 0xbe0000003e000000u64 + (sent << 32) + 3 * sent
+            list.put_word_le(mut pcm, sample)
+            if list.len(playback) < capacity {
+                list.push(mut playback, sample)
+                accepted += 1
+            } else {
+                rejected += 1
+            }
+        }
+        assert(pipewire.push_playback(mut out, pcm)? == accepted)
+        let requested = (step * 7) % 37
+        let room = 1 + (step * 13 + 19) % 31
+        let frames = if requested == 0 || requested > room {
+            room
+        } else {
+            requested
+        }
+        let mut stereo = list.filled(room * 8 + 3, 0x55u8)
+        let mut chunk = list.filled(16, 0xffu8)
+        assert(
+            pipewire.process_playback(mut out, output.epoch, requested, mut stereo, mut chunk)?
+                == frames,
+        )
+        assert((list.word_le(chunk, 0) : u32) == 0)
+        assert((list.word_le(chunk, 4) : u32) == int.narrow(frames * 8))
+        assert((list.word_le(chunk, 8) : u64) == 8)
+        for i in frames * 8 .. list.len(stereo) {
+            assert(stereo[i] == 0x55)
+        }
+        let maxsize = frames * 4 + 3
+        let offset = step * 29 + 7
+        let mut mono = list.filled(maxsize, 0x77u8)
+        let flags: u32 = if step % 17 == 0 {
+            1
+        } else if step % 11 == 0 {
+            2
+        } else {
+            0
+        }
+        let mut retained = 0u64
+        for i in 0u64 .. frames {
+            let expected = if list.is_empty(playback) {
+                missed += 1
+                0u64
+            } else {
+                list.remove(mut playback, 0)
+            }
+            assert((list.word_le(stereo, i * 8) : u64) == expected)
+            for j in 0u64 .. 4 {
+                mono[(offset + 4 * i + j) % maxsize] = stereo[i * 8 + j]
+            }
+            if flags == 1 || list.len(capture) == capacity {
+                dropped += 1
+            } else {
+                let left: u32 = if flags == 2 {
+                    0
+                } else {
+                    int.truncate(expected)
+                }
+                list.push(mut capture, left)
+                retained += 1
+            }
+        }
+        list.set_word_le(mut chunk, 0, (int.narrow(offset) : u32))
+        list.set_word_le(mut chunk, 4, (int.narrow(frames * 4 + step % 6) : u32))
+        list.set_word_le(mut chunk, 8, 4i32)
+        list.set_word_le(mut chunk, 12, flags)
+        assert(pipewire.process_capture(mut mic, input.epoch, mono, chunk)? == retained)
+        let wanted = (step * 17 + 3) % 24
+        let mut read = list.filled(wanted * 4, 0xabu8)
+        let got = pipewire.pull_capture(mut mic, mut read)?
+        let mut delivered = 0u64
+        for i in 0u64 .. wanted {
+            let expected = if list.is_empty(capture) {
+                short += 1
+                0xababababu32
+            } else {
+                delivered += 1
+                list.remove(mut capture, 0)
+            }
+            assert((list.word_le(read, i * 4) : u32) == expected)
+        }
+        assert(got == delivered)
+        clock += frames
+        let sink = pipewire.device_stats_into(out, mut stats)?
+        let source = pipewire.device_stats(mic)
+        assert(sink.callback_frames_total == clock && source.callback_frames_total == clock)
+        assert(sink.playback_overruns == rejected && sink.playback_underruns == missed)
+        assert(source.capture_overruns == dropped && source.capture_underruns == short)
+        assert((list.word_le(stats, 8) : u64) == missed && (list.word_le(stats, 32) : u64) == clock)
+    }
+    assert(rejected > 0 && missed > 0 && dropped > 0 && short > 0)
+    pipewire.global_removed(mut out, output.epoch, inventory.capture.devices[0].global_id)
+    assert(pipewire.device_state(out) == Running)
+    pipewire.global_removed(mut out, output.epoch, inventory.playback.devices[0].global_id)
+    assert(pipewire.device_state(out) == Lost)
+    assert(result.is_err(pipewire.push_playback(mut out, b"")))
+    let fresh = pipewire.reopen_device(mut out, inventory)?
+    negotiate(mut out, fresh, true, inventory.playback.devices[0])?
+    assert(result.is_err(pipewire.stream_state(mut out, output.epoch, -1)))
+    let mut plane = list.filled(8, 0xffu8)
+    let mut chunk = list.filled(16, 0xffu8)
+    assert(pipewire.process_playback(mut out, fresh.epoch, 1, mut plane, mut chunk)? == 1)
+    assert((list.word_le(plane, 0) : u64) == 0)
+    assert(pipewire.device_stats(out).callback_frames_total == 1)
+    assert(result.is_err(pipewire.stream_state(mut mic, input.epoch, 0)))
+    assert(pipewire.device_state(mic) == Lost)
+    let reopened = pipewire.reopen_device(mut mic, inventory)?
+    negotiate(mut mic, reopened, false, inventory.capture.devices[0])?
+    assert(pipewire.pull_capture(mut mic, mut plane)? == 0)
+    pipewire.stop_device(mut mic)
+    pipewire.stop_device(mut out)
+    pipewire.close_device(take mic)
+    pipewire.close_device(take out)
+    Ok(())
+}
+
+@test
+fn virtual_loopback(n: Net, c: Clock) -> Result[(), pipewire.Error] waits {
+    let inventory = pipewire.inventory(
+        n,
+        "virtual",
+        "pipewire-law",
+        At(c, host.mono_ns(c) + 3000000000),
+    )?
+    assert(inventory.playback.total_found == 1 && inventory.capture.total_found == 1)
+    let sink = inventory.playback.devices[0]
+    let source = inventory.capture.devices[0]
+    assert(sink.id == "law.out" && sink.name == "Virtual speakers" && sink.is_default)
+    assert(source.id == "law.in" && source.name == "Virtual microphone" && source.is_default)
+    assert(sink.serial != 0 && sink.serial != source.serial && source.serial != 0)
+    let mut wrong = pipewire.open_device_on(Playback, Id("law.in"), 64)?
+    assert(result.is_err(pipewire.start_device(mut wrong, inventory)))
+    for capacity in [1u64, 7u64, 32u64, 127u64] {
+        differential(inventory, capacity)?
+    }
+    let mut dev = pipewire.open_device_on(Playback, SystemDefault, 128)?
+    for byte in [0u64, 8u64, 12u64, 32u64, 56u64, 80u64, 104u64, 128u64, 160u64, 164u64] {
+        let conn = pipewire.reopen_device(mut dev, inventory)?
+        let mut invalid = format_fixture(true)
+        invalid[12] = 4
+        invalid[byte] ^= 1
+        assert(result.is_err(pipewire.format_changed(mut dev, conn.epoch, invalid)))
+        assert(pipewire.device_state(dev) == Lost)
+    }
+    Ok(())
+}

@@ -1,0 +1,396 @@
+//! F32LE PCM. One owner serializes application calls and PipeWire process events per device.
+
+pub const SAMPLE_RATE: u64 = 48000
+
+pub type DeviceMode: key + send = Playback | Capture
+
+pub type DeviceTarget: send = SystemDefault | Id(String)
+
+pub type DeviceState: key + send = Stopped | Connecting | Running | Lost
+
+pub type Error: send =
+    BadArg
+    | InvalidState
+    | MissingDevice
+    | Disconnected
+    | SocketError(NetError)
+    | BackendError
+    | Protocol
+    | BadFormat
+    | Limit
+
+pub type DeviceStats: plain + send {
+    playback_overruns: u64,
+    playback_underruns: u64,
+    capture_overruns: u64,
+    capture_underruns: u64,
+    callback_frames_total: u64,
+}
+
+/// Arguments for pw_stream_new and pw_stream_connect. Keep epoch with the listener.
+pub type Connection: send {
+    epoch: u64,
+    properties: List[(String, String)],
+    direction: u32,
+    target_id: u32,
+    flags: u32,
+    param: Bytes,
+}
+
+type Ring: send {
+    data: Bytes,
+    head: u64,
+    used: u64,
+}
+
+pub opaque type Device: send {
+    mode: DeviceMode,
+    target: DeviceTarget,
+    ring: Ring,
+    stats: DeviceStats,
+    epoch: u64,
+    state: DeviceState,
+    selected: Option[u32],
+    streaming: bool,
+    negotiated: bool,
+}
+
+fn empty_stats() -> DeviceStats noalloc {
+    DeviceStats(
+        playback_overruns: 0,
+        playback_underruns: 0,
+        capture_overruns: 0,
+        capture_underruns: 0,
+        callback_frames_total: 0,
+    )
+}
+
+fn select_node(nodes: DeviceList, target: DeviceTarget) -> Result[Option[u64], Error] noalloc {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(nodes.devices) {
+        let matches = match target {
+            SystemDefault => nodes.devices[i].is_default,
+            Id(id) => nodes.devices[i].id == id,
+        }
+        if matches {
+            if option.is_some(found) {
+                return Error(MissingDevice)
+            }
+            found = Some(i)
+        }
+    }
+    if option.is_none(found) {
+        if let Id(_) = target {
+            return Error(MissingDevice)
+        }
+        if list.is_empty(nodes.devices) {
+            return Error(MissingDevice)
+        }
+    }
+    Ok(found)
+}
+
+/// Allocate once. Playback may be primed before start_device.
+pub fn open_device_on(
+    mode: DeviceMode,
+    take target: DeviceTarget,
+    ring_frames: u64,
+) -> Result[Device, Error] {
+    if ring_frames == 0 || ring_frames > 480000 {
+        return Error(BadArg)
+    }
+    let stride: u64 = if mode == Playback {
+        8
+    } else {
+        4
+    }
+    Ok(Device(
+        mode: mode,
+        target: take target,
+        ring: Ring(data: list.filled(ring_frames * stride, 0u8), head: 0, used: 0),
+        stats: empty_stats(),
+        epoch: 0,
+        state: Stopped,
+        selected: None,
+        streaming: false,
+        negotiated: false,
+    ))
+}
+
+fn endpoints(devices: Inventory, mode: DeviceMode) -> View[DeviceList] in devices noalloc {
+    if mode == Playback {
+        view devices.playback
+    } else {
+        view devices.capture
+    }
+}
+
+/// Begin a connection. Only negotiated, streaming callbacks move the device clock.
+pub fn start_device(mut d: Device, devices: Inventory) -> Result[Connection, Error] {
+    if d.state != Stopped {
+        return Error(InvalidState)
+    }
+    let nodes = endpoints(devices, d.mode)
+    let selected = select_node(nodes, d.target)?
+    let category = if d.mode == Playback {
+        "Playback"
+    } else {
+        "Capture"
+    }
+    let mut props: List[
+        (String, String),
+    ] = [
+        ("media.type", "Audio"),
+        ("media.category", take category),
+        ("media.role", "Game"),
+        ("node.rate", "1/48000"),
+        ("node.dont-reconnect", "true"),
+    ]
+    if let Some(i) = selected {
+        let node = nodes.devices[i]
+        let mut object = string.new()
+        if node.serial != 0 {
+            string.push_uint(mut object, node.serial, 10, 0, '0')
+        } else {
+            object = string.from(node.id)
+        }
+        list.push(mut props, ("target.object", take object))
+        list.push(mut props, ("node.dont-fallback", "true"))
+        d.selected = Some(node.global_id)
+    } else {
+        d.selected = None
+    }
+    d.epoch += 1
+    d.state = Connecting
+    Ok(Connection(
+        epoch: d.epoch,
+        properties: take props,
+        direction: if d.mode == Capture {
+            0
+        } else {
+            1
+        },
+        target_id: 0xffffffff,
+        flags: 1 | 4 | 16 | 128,
+        param: enum_format(d.mode),
+    ))
+}
+
+fn clear_stream(mut d: Device, state: DeviceState) noalloc {
+    d.state = state
+    d.negotiated = false
+    d.streaming = false
+    d.selected = None
+    d.ring.head = 0
+    d.ring.used = 0
+}
+
+pub fn stop_device(mut d: Device) noalloc {
+    clear_stream(mut d, Stopped)
+    d.stats = empty_stats()
+}
+
+pub fn close_device(take d: Device) noalloc {
+    let _ = take d
+}
+
+pub fn reopen_device(mut d: Device, devices: Inventory) -> Result[Connection, Error] {
+    if d.state != Lost && d.state != Stopped {
+        return Error(InvalidState)
+    }
+    stop_device(mut d)
+    start_device(mut d, devices)
+}
+
+fn current(d: Device, epoch: u64) -> bool noalloc {
+    epoch == d.epoch && (d.state == Connecting || d.state == Running)
+}
+
+fn update_state(mut d: Device) noalloc {
+    d.state = if d.streaming && d.negotiated {
+        Running
+    } else {
+        Connecting
+    }
+}
+
+/// pw_stream_state_changed. A core error is also reported as state -1.
+pub fn stream_state(mut d: Device, epoch: u64, state: i32) -> Result[(), Error] noalloc {
+    if !current(d, epoch) {
+        return Error(InvalidState)
+    }
+    if state <= 0 || state > 3 {
+        clear_stream(mut d, Lost)
+        return Error(Disconnected)
+    }
+    d.streaming = state == 3
+    update_state(mut d)
+    Ok(())
+}
+
+pub fn global_removed(mut d: Device, epoch: u64, id: u32) noalloc {
+    if current(d, epoch) && d.selected == Some(id) {
+        clear_stream(mut d, Lost)
+    }
+}
+
+/// pw_stream_param_changed for SPA_PARAM_Format. An absent format suspends processing.
+pub fn format_changed(mut d: Device, epoch: u64, param: Bytes) -> Result[(), Error] noalloc {
+    if !current(d, epoch) {
+        return Error(InvalidState)
+    }
+    if !list.is_empty(param) {
+        if let Error(e) = check_format(d.mode, param) {
+            clear_stream(mut d, Lost)
+            return Error(e)
+        }
+    }
+    d.negotiated = !list.is_empty(param)
+    update_state(mut d)
+    Ok(())
+}
+
+pub fn device_state(d: Device) -> DeviceState noalloc {
+    d.state
+}
+
+pub fn device_stats(d: Device) -> DeviceStats noalloc {
+    d.stats
+}
+
+pub fn device_stats_into(d: Device, mut out: Bytes) -> Result[DeviceStats, Error] noalloc {
+    if list.len(out) < 40 {
+        return Error(BadArg)
+    }
+    list.set_word_le(mut out, 0, d.stats.playback_overruns)
+    list.set_word_le(mut out, 8, d.stats.playback_underruns)
+    list.set_word_le(mut out, 16, d.stats.capture_overruns)
+    list.set_word_le(mut out, 24, d.stats.capture_underruns)
+    list.set_word_le(mut out, 32, d.stats.callback_frames_total)
+    Ok(d.stats)
+}
+
+fn writable(r: Ring, count: u64) -> u64 noalloc {
+    order.min(list.len(r.data) - r.used, count)
+}
+
+fn write(mut r: Ring, src: Bytes, silence: bool) noalloc {
+    let at = (r.head + r.used) % list.len(r.data)
+    let n = list.len(src)
+    let first = order.min(n, list.len(r.data) - at)
+    if silence {
+        list.fill_slice(mut r.data, at, first, 0)
+        list.fill_slice(mut r.data, 0, n - first, 0)
+    } else {
+        list.copy_from_slice(mut r.data, at, list.slice(src, 0, first))
+        list.copy_from_slice(mut r.data, 0, list.slice(src, first, n))
+    }
+    r.used += n
+}
+
+fn read(mut r: Ring, mut dst: Bytes, count: u64) -> u64 noalloc {
+    let n = order.min(r.used, count)
+    let first = order.min(n, list.len(r.data) - r.head)
+    list.copy_from_slice(mut dst, 0, list.slice(r.data, r.head, r.head + first))
+    list.copy_from_slice(mut dst, first, list.slice(r.data, 0, n - first))
+    r.head = (r.head + n) % list.len(r.data)
+    r.used -= n
+    n
+}
+
+pub fn push_playback(mut d: Device, pcm: Bytes) -> Result[u64, Error] noalloc {
+    if d.mode != Playback || d.state == Lost {
+        return Error(InvalidState)
+    }
+    if list.len(pcm) % 8 != 0 {
+        return Error(BadArg)
+    }
+    let n = writable(d.ring, list.len(pcm))
+    write(mut d.ring, list.slice(pcm, 0, n), false)
+    d.stats.playback_overruns += (list.len(pcm) - n) / 8
+    Ok(n / 8)
+}
+
+pub fn pull_capture(mut d: Device, mut pcm: Bytes) -> Result[u64, Error] noalloc {
+    if d.mode != Capture || d.state == Lost {
+        return Error(InvalidState)
+    }
+    let count = list.len(pcm)
+    if count % 4 != 0 {
+        return Error(BadArg)
+    }
+    let n = read(mut d.ring, mut pcm, count)
+    d.stats.capture_underruns += (count - n) / 4
+    Ok(n / 4)
+}
+
+/// One mapped spa_data plane, exactly maxsize bytes, and its 16-byte spa_chunk.
+/// Return value sets pw_buffer.size in frames. Requeue the buffer on every path.
+pub fn process_playback(
+    mut d: Device,
+    epoch: u64,
+    requested: u64,
+    mut data: Bytes,
+    mut chunk: Bytes,
+) -> Result[u64, Error] noalloc {
+    if list.len(chunk) < 16 {
+        return Error(BadArg)
+    }
+    list.fill_slice(mut chunk, 0, 16, 0)
+    if epoch != d.epoch || d.mode != Playback || d.state != Running {
+        return Error(InvalidState)
+    }
+    let available = list.len(data) / 8
+    if available == 0 || list.len(data) > 0xffffffff {
+        return Error(BadArg)
+    }
+    let frames = if requested == 0 {
+        available
+    } else {
+        order.min(requested, available)
+    }
+    let count = frames * 8
+    let n = read(mut d.ring, mut data, count)
+    list.fill_slice(mut data, n, count - n, 0)
+    list.set_word_le(mut chunk, 4, (int.narrow(count) : u32))
+    list.set_word_le(mut chunk, 8, 8i32)
+    d.stats.callback_frames_total += frames
+    d.stats.playback_underruns += frames - n / 8
+    Ok(frames)
+}
+
+/// Accept whole mono frames from a possibly wrapped SPA chunk. EMPTY is silence.
+/// CORRUPTED consumes clock time and counts as lost without exposing stale bytes.
+pub fn process_capture(
+    mut d: Device,
+    epoch: u64,
+    data: Bytes,
+    chunk: Bytes,
+) -> Result[u64, Error] noalloc {
+    if epoch != d.epoch || d.mode != Capture || d.state != Running {
+        return Error(InvalidState)
+    }
+    let maxsize = list.len(data)
+    if list.len(chunk) < 16 || maxsize == 0 || maxsize > 0xffffffff {
+        return Error(BadArg)
+    }
+    let stride = word(chunk, 8)
+    if stride != 0 && stride != 4 {
+        return Error(BadFormat)
+    }
+    let offset = (int.widen(word(chunk, 0)) : u64) % maxsize
+    let size: u64 = int.widen(word(chunk, 4))
+    let frames = order.min(size, maxsize) / 4
+    let flags = word(chunk, 12)
+    d.stats.callback_frames_total += frames
+    if flags & 1 != 0 {
+        d.stats.capture_overruns += frames
+        return Ok(0)
+    }
+    let n = writable(d.ring, frames * 4)
+    let first = order.min(n, maxsize - offset)
+    write(mut d.ring, list.slice(data, offset, offset + first), flags & 2 != 0)
+    write(mut d.ring, list.slice(data, 0, n - first), flags & 2 != 0)
+    d.stats.capture_overruns += frames - n / 4
+    Ok(n / 4)
+}

@@ -1,0 +1,357 @@
+//! PipeWire native protocol v3. Core, Client, Registry and Metadata have local IDs 0..3.
+
+pub const MAX_DEVICES: u64 = 64
+
+const NODE: String = "PipeWire:Interface:Node"
+
+const METADATA: String = "PipeWire:Interface:Metadata"
+
+pub type DeviceInfo: send {
+    id: String,
+    name: String,
+    global_id: u32,
+    serial: u64,
+    is_default: bool,
+    channels: u64,
+    sample_rate: u64,
+}
+
+pub type DeviceList: send {
+    devices: List[DeviceInfo],
+    total_found: u64,
+    truncated: bool,
+}
+
+pub type Inventory: send {
+    playback: DeviceList,
+    capture: DeviceList,
+}
+
+type Registry {
+    sinks: List[DeviceInfo],
+    sources: List[DeviceInfo],
+    default_sink: String,
+    default_source: String,
+    metadata: Option[u32],
+}
+
+fn put_string(mut b: Bytes, s: String) {
+    let at = begin_pod(mut b, SPA_STRING)
+    list.append(mut b, string.as_bytes(s))
+    list.push(mut b, 0)
+    end_pod(mut b, at)
+}
+
+fn message(mut b: Bytes, id: u32, op: u32, mut seq: u32) -> u64 {
+    put(mut b, id)
+    put(mut b, op << 24)
+    put(mut b, seq)
+    put(mut b, 0)
+    seq += 1
+    begin_pod(mut b, SPA_STRUCT)
+}
+
+fn finish_message(mut b: Bytes, at: u64) {
+    end_pod(mut b, at)
+    let size: u32 = int.narrow(list.len(b) - at)
+    let header = word(b, at - 12) | size
+    list.set_word_le(mut b, at - 12, header)
+}
+
+fn handshake(mut b: Bytes, mut seq: u32) {
+    let hello = message(mut b, 0, 1, mut seq)
+    scalar(mut b, SPA_INT, 3)
+    finish_message(mut b, hello)
+    let update = message(mut b, 1, 2, mut seq)
+    let props = begin_pod(mut b, SPA_STRUCT)
+    scalar(mut b, SPA_INT, 1)
+    put_string(mut b, "application.name")
+    put_string(mut b, "Hirsel audio")
+    end_pod(mut b, props)
+    finish_message(mut b, update)
+    let registry = message(mut b, 0, 5, mut seq)
+    scalar(mut b, SPA_INT, 3)
+    scalar(mut b, SPA_INT, 2)
+    finish_message(mut b, registry)
+}
+
+fn bind_metadata(mut b: Bytes, mut seq: u32, global_id: u32) {
+    let bind = message(mut b, 2, 1, mut seq)
+    scalar(mut b, SPA_INT, global_id)
+    put_string(mut b, METADATA)
+    scalar(mut b, SPA_INT, 3)
+    scalar(mut b, SPA_INT, 3)
+    finish_message(mut b, bind)
+}
+
+fn core_reply(mut b: Bytes, mut seq: u32, op: u32, id: u32, token: u32) {
+    let at = message(mut b, 0, op, mut seq)
+    scalar(mut b, SPA_INT, id)
+    scalar(mut b, SPA_INT, token)
+    finish_message(mut b, at)
+}
+
+fn number(b: Bytes, mut at: u64) -> Result[u32, Error] noalloc {
+    let p = next_pod(b, mut at)?
+    if p.kind != SPA_INT || p.size != 4 {
+        return Error(Protocol)
+    }
+    Ok(word(b, p.start))
+}
+
+fn field(b: Bytes, mut at: u64) -> Result[View[String], Error] in b noalloc {
+    let p = next_pod(b, mut at)?
+    if p.kind == SPA_NONE && p.size == 0 {
+        return Ok(string.slice("", 0, 0))
+    }
+    if p.kind != SPA_STRING || p.size == 0 {
+        return Error(Protocol)
+    }
+    let end = p.start + p.size - 1
+    if b[end] != 0 || option.is_some(list.find_byte(b, p.start, end, 0)) {
+        return Error(Protocol)
+    }
+    let Some(s) = string.view_utf8(list.slice(b, p.start, end)) else {
+        return Error(Protocol)
+    }
+    Ok(s)
+}
+
+fn uint(s: String) -> u64 noalloc {
+    result.unwrap_or(int.parse_uint(s, 10), 0)
+}
+
+fn global_event(mut r: Registry, b: Bytes) -> Result[(), Error] {
+    let mut at = 0u64
+    let id = number(b, mut at)?
+    let _ = number(b, mut at)?
+    let kind = field(b, mut at)?
+    let version = number(b, mut at)?
+    if kind != NODE && kind != METADATA {
+        return Ok(())
+    }
+    let dict = next_pod(b, mut at)?
+    if dict.kind != SPA_STRUCT {
+        return Error(Protocol)
+    }
+    let props = list.slice(b, dict.start, dict.start + dict.size)
+    at = 0
+    let count = number(props, mut at)?
+    let mut node = DeviceInfo(
+        id: "",
+        name: "",
+        global_id: id,
+        serial: 0,
+        is_default: false,
+        channels: 0,
+        sample_rate: 0,
+    )
+    let mut sink = false
+    let mut source = false
+    let mut rate = 0u64
+    for _ in 0u32 .. count {
+        let key = field(props, mut at)?
+        let value = field(props, mut at)?
+        if key == "media.class" {
+            sink = value == "Audio/Sink" || string.starts_with(value, "Audio/Sink/")
+            source = value == "Audio/Source" || string.starts_with(value, "Audio/Source/")
+        } else if key == "node.name" {
+            node.id = string.from(value)
+        } else if key == "node.description" && value != ""
+            || key == "node.nick" && node.name == "" {
+            node.name = string.from(value)
+        } else if key == "object.serial" {
+            node.serial = uint(value)
+        } else if key == "audio.channels" {
+            node.channels = uint(value)
+        } else if key == "audio.rate" {
+            node.sample_rate = uint(value)
+        } else if key == "node.rate" && string.starts_with(value, "1/") {
+            rate = uint(string.slice(value, 2, string.byte_len(value)))
+        } else if key == "metadata.name" && value == "default" && kind == METADATA && version >= 3 {
+            r.metadata = Some(id)
+        }
+    }
+    if kind != NODE || node.id == "" || !sink && !source {
+        return Ok(())
+    }
+    if node.name == "" {
+        node.name = string.from(node.id)
+    }
+    if node.sample_rate == 0 {
+        node.sample_rate = rate
+    }
+    if list.len(r.sinks) + list.len(r.sources) >= 1024 {
+        return Error(Limit)
+    }
+    if sink {
+        list.push(mut r.sinks, take node)
+    } else {
+        list.push(mut r.sources, take node)
+    }
+    Ok(())
+}
+
+fn remove_global(mut nodes: List[DeviceInfo], id: u32) {
+    for i in 0u64 .. list.len(nodes) {
+        if nodes[i].global_id == id {
+            let _ = list.remove(mut nodes, i)
+            return
+        }
+    }
+}
+
+fn default_name(s: String) -> String {
+    region r {
+        if let Ok(doc) = std.json.parse(r, s) {
+            if let Some(Str(name)) = std.json.field(doc, "name") {
+                return string.from(text.as_string(name))
+            }
+        }
+    }
+    ""
+}
+
+fn metadata_event(mut r: Registry, b: Bytes) -> Result[(), Error] {
+    let mut at = 0u64
+    let subject = number(b, mut at)?
+    let key = field(b, mut at)?
+    let _ = field(b, mut at)?
+    let value = field(b, mut at)?
+    if subject == 0 {
+        if key == "default.audio.sink" || key == "" {
+            r.default_sink = default_name(value)
+        }
+        if key == "default.audio.source" || key == "" {
+            r.default_source = default_name(value)
+        }
+    }
+    Ok(())
+}
+
+fn receive(mut input: ReadHalf, mut b: Bytes, count: u64, until: Until) -> Result[(), Error] waits {
+    match net.read_exact(mut input, mut b, count, until) {
+        Ok(true) => Ok(()),
+        Ok(false) => Error(Disconnected),
+        Error(e) => Error(SocketError(e)),
+    }
+}
+
+fn send(mut output: WriteHalf, b: Bytes, until: Until) -> Result[(), Error] waits {
+    match net.send_all(mut output, b, b"", until) {
+        Ok(()) => Ok(()),
+        Error(e) => match e.cause {
+            Network(err) => Error(SocketError(err)),
+            ShortWrite => Error(Disconnected),
+        },
+    }
+}
+
+fn roundtrip(
+    mut r: Registry,
+    mut input: ReadHalf,
+    mut output: WriteHalf,
+    mut out: Bytes,
+    mut seq: u32,
+    until: Until,
+) -> Result[(), Error] waits {
+    let token = seq | 0x40000000
+    core_reply(mut out, mut seq, 2, 0, token)
+    send(mut output, out, until)?
+    list.clear(mut out)
+    let mut header: Bytes = list.with_capacity(16)
+    let mut b: Bytes = list.new()
+    for _ in 0u64 .. 8192 {
+        list.clear(mut header)
+        receive(mut input, mut header, 16, until)?
+        let id = word(header, 0)
+        let op = word(header, 4) >> 24
+        let n: u64 = int.widen(word(header, 4) & 0xffffff)
+        if n > 1048576 || word(header, 12) != 0 {
+            return Error(Protocol)
+        }
+        list.clear(mut b)
+        receive(mut input, mut b, n, until)?
+        let mut at = 0u64
+        let p = next_pod(b, mut at)?
+        if p.kind != SPA_STRUCT {
+            return Error(Protocol)
+        }
+        let body = list.slice(b, p.start, p.start + p.size)
+        at = 0
+        if id == 0 && (op == 1 || op == 2) {
+            let object = number(body, mut at)?
+            let sequence = number(body, mut at)?
+            if op == 2 {
+                core_reply(mut out, mut seq, 3, object, sequence)
+                send(mut output, out, until)?
+                list.clear(mut out)
+            } else if object == 0 && sequence == token {
+                return Ok(())
+            }
+        } else if id == 0 && op == 3 {
+            return Error(BackendError)
+        } else if id == 2 && op == 0 {
+            global_event(mut r, body)?
+        } else if id == 2 && op == 1 {
+            let removed = number(body, mut at)?
+            remove_global(mut r.sinks, removed)
+            remove_global(mut r.sources, removed)
+            if r.metadata == Some(removed) {
+                r.metadata = None
+                r.default_sink = ""
+                r.default_source = ""
+            }
+        } else if id == 3 && op == 0 && option.is_some(r.metadata) {
+            metadata_event(mut r, body)?
+        }
+    }
+    Error(Limit)
+}
+
+fn devices(take nodes: List[DeviceInfo], default_id: String) -> DeviceList {
+    let mut entries = take nodes
+    let total = list.len(entries)
+    if total > MAX_DEVICES {
+        list.truncate(mut entries, MAX_DEVICES)
+    }
+    for i in 0u64 .. list.len(entries) {
+        let selected = entries[i].id == default_id
+        entries[i].is_default = selected
+    }
+    DeviceList(devices: take entries, total_found: total, truncated: total > MAX_DEVICES)
+}
+
+/// Query one PipeWire native socket under a single absolute deadline.
+pub fn inventory(
+    n: Net,
+    root: String,
+    path: String,
+    until: Until,
+) -> Result[Inventory, Error] waits {
+    let socket = host.connect_unix(n, root, path, until) ?=> |e| SocketError(e)
+    let (mut input, mut output) = net.split(take socket)
+    let mut r = Registry(
+        sinks: list.new(),
+        sources: list.new(),
+        default_sink: "",
+        default_source: "",
+        metadata: None,
+    )
+    let mut out: Bytes = list.new()
+    let mut seq = 0u32
+    handshake(mut out, mut seq)
+    roundtrip(mut r, mut input, mut output, mut out, mut seq, until)?
+    if let Some(id) = r.metadata {
+        bind_metadata(mut out, mut seq, id)
+        roundtrip(mut r, mut input, mut output, mut out, mut seq, until)?
+    }
+    let Registry(
+        sinks: take sinks,
+        sources: take sources,
+        default_sink: take sink,
+        default_source: take source,
+        ..,
+    ) = take r
+    Ok(Inventory(playback: devices(take sinks, sink), capture: devices(take sources, source)))
+}
