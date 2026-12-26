@@ -1,0 +1,662 @@
+type Bus {
+    callback: Option[coreaudio.IOProc],
+    object: u32,
+    stopped: u64,
+    disposed: u64,
+    muted: u32,
+    start_error: bool,
+    dispose_error: bool,
+}
+
+fn bus() -> Bus {
+    Bus(
+        callback: None,
+        object: 0,
+        stopped: 0,
+        disposed: 0,
+        muted: 0,
+        start_error: false,
+        dispose_error: false,
+    )
+}
+
+fn zeros(n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    list.fill(mut b, n, 0)
+    take b
+}
+
+fn word(n: u32) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.put_word_le(mut b, n)
+    take b
+}
+
+fn property_value(p: coreaudio.Property, hz: u64, online: bool) -> Result[Bytes, coreaudio.Error] {
+    assert(p.element == 0)
+    let rate: f64 = float.from_int(hz)
+    if p.object == 1 {
+        assert(p.scope == 0x676c6f62)
+        match p.selector {
+            0x64657623 => return Ok(b"\x15\0\0\0\x1f\0\0\0\x20\0\0\0"),
+            0x64496e20 => return Ok(word(21)),
+            0x644f7574 => return Ok(word(31)),
+            _ => return Error(BadProperty),
+        }
+    }
+    let input = p.scope == 0x696e7074
+    let duplex = p.object == 32
+    let enabled = duplex || (input && p.object == 21) || (!input && p.object == 31)
+    match p.selector {
+        0x6c69766e => Ok(word(
+            if !duplex || online {
+                1
+            } else {
+                0
+            },
+        )),
+        0x75696420 => Ok(
+            match p.object {
+                21 => b"mic",
+                31 => b"speaker",
+                _ => b"pair"
+            },
+        ),
+        0x6c6e616d => Ok(b"Desk"),
+        0x6e737274 => {
+            let mut raw = zeros(8)
+            list.set_word_le(mut raw, 0, float.to_bits64(rate))
+            Ok(take raw)
+        },
+        0x736c6179 => {
+            assert(input || p.scope == 0x6f757470)
+            if !enabled {
+                return Ok(word(0))
+            }
+            let mut raw = zeros(
+                if duplex {
+                    40
+                } else {
+                    24
+                },
+            )
+            list.set_word_le(
+                mut raw,
+                0,
+                if duplex {
+                    2u32
+                } else {
+                    1u32
+                },
+            )
+            list.set_word_le(
+                mut raw,
+                8,
+                if p.object == 31 {
+                    2u32
+                } else {
+                    1u32
+                },
+            )
+            if duplex {
+                list.set_word_le(mut raw, 24, 1u32)
+            }
+            Ok(take raw)
+        },
+        0x73746d23 => {
+            assert(input || p.scope == 0x6f757470)
+            if !enabled {
+                Ok(list.new())
+            } else if duplex {
+                Ok(b"\x65\0\0\0\x66\0\0\0")
+            } else {
+                Ok(word(
+                    if input {
+                        101
+                    } else {
+                        103
+                    },
+                ))
+            }
+        },
+        0x73666d74 => {
+            assert(p.scope == 0x676c6f62 && p.object >= 101 && p.object <= 103)
+            let width = if p.object == 103 {
+                2u32
+            } else {
+                1u32
+            }
+            let mut raw: Bytes = list.with_capacity(40)
+            list.put_word_le(mut raw, float.to_bits64(rate))
+            for field in [0x6c70636du32, 9u32, width * 4, 1u32, width * 4, width, 32u32, 0u32] {
+                list.put_word_le(mut raw, field)
+            }
+            Ok(take raw)
+        },
+        _ => Error(BadProperty),
+    }
+}
+
+fn properties(p: coreaudio.Property, hz: u64, online: bool) -> Result[Bytes, coreaudio.Error] {
+    let value = property_value(p, hz, online)?
+    let text = p.selector == 0x75696420 || p.selector == 0x6c6e616d
+    let mut held = false
+    let reply = coreaudio.read_property(
+        p,
+        scoped fn(op: coreaudio.PropertyCall, mut data: Bytes) -> Result[u64, coreaudio.Error] {
+            match op {
+                AudioObjectGetPropertyDataSize(address) => {
+                    assert(p == address)
+                    Ok(
+                        if text {
+                            8u64
+                        } else {
+                            list.len(value)
+                        },
+                    )
+                },
+                AudioObjectGetPropertyData(address) => {
+                    assert(p == address)
+                    if text {
+                        assert(!held)
+                        held = true
+                        list.set_word_le(mut data, 0, 1122u64)
+                    } else {
+                        list.copy_from_slice(mut data, 0, value)
+                    }
+                    Ok(list.len(data))
+                },
+                CFStringGetCString(reference, encoding) => {
+                    assert(held && reference == 1122 && encoding == 0x08000100)
+                    list.copy_from_slice(mut data, 0, value)
+                    data[list.len(value)] = 0
+                    Ok(1)
+                },
+                CFRelease(reference) => {
+                    assert(held && reference == 1122)
+                    held = false
+                    Ok(0)
+                },
+            }
+        },
+    )
+    assert(!held)
+    take reply
+}
+
+fn read(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
+    properties(p, 48000, true)
+}
+
+fn operate(mut b: Bus, take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
+    match take op {
+        CreateIOProcID(object, take io) => {
+            assert(option.is_none(b.callback))
+            b.object = object
+            b.callback = Some(take io)
+            Ok(1234)
+        },
+        SetPropertyData(p, take data) => {
+            assert(p.object == 32 && p.selector == 0x73757365 && p.element == 0)
+            assert(list.len(data) == 20 && list.word_le(data, 0) == 1234u64)
+            assert(list.word_le(data, 8) == 2u32 && list.word_le(data, 12) == 0u64)
+            b.muted = p.scope
+            Ok(0)
+        },
+        Start(object, id) => {
+            assert(b.object == object && id == 1234)
+            if b.start_error {
+                Error(BackendError(-99))
+            } else {
+                Ok(0)
+            }
+        },
+        Stop(object, id) => {
+            assert(b.object == object && id == 1234)
+            b.stopped += 1
+            Ok(0)
+        },
+        DestroyIOProcID(object, id) => {
+            assert(b.object == object && id == 1234)
+            if b.dispose_error {
+                return Error(BackendError(-77))
+            }
+            b.callback = None
+            b.disposed += 1
+            Ok(0)
+        },
+    }
+}
+
+fn start(mut dev: coreaudio.Device, mut b: Bus, hz: u64) -> Result[(), coreaudio.Error] {
+    coreaudio.start_device(
+        mut dev,
+        scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
+            properties(p, hz, true)
+        },
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
+            operate(mut b, take op)
+        },
+    )
+}
+
+fn stop(mut dev: coreaudio.Device, mut b: Bus) -> Result[(), coreaudio.Error] {
+    coreaudio.stop_device(
+        mut dev,
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
+            operate(mut b, take op)
+        },
+    )
+}
+
+fn close(take dev: coreaudio.Device, mut b: Bus) {
+    let done = coreaudio.close_device(
+        take dev,
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
+            operate(mut b, take op)
+        },
+    )
+    assert(result.is_ok(done) && option.is_none(b.callback))
+}
+
+fn buffer(width: u32, frames: u64) -> coreaudio.AudioBuffer {
+    let n: u64 = int.widen(width)
+    let mut data = zeros(n * frames * 4 + 4)
+    list.set_word_le(mut data, n * frames * 4, 0x13572468u32)
+    coreaudio.AudioBuffer(channels: width, byte_size: int.narrow(n * frames * 4), data: take data)
+}
+
+fn sample(id: u64) -> f32 noalloc {
+    let v: f32 = float.from_int(id)
+    v / 65536.0f32
+}
+
+fn loopback(capacity: u64, split: bool) -> Result[(), coreaudio.Error] {
+    let mut out = bus()
+    let mut mic = bus()
+    let mut speaker = coreaudio.open_device_on(
+        Playback,
+        if split {
+            Id("pair")
+        } else {
+            SystemDefault
+        },
+        2,
+        capacity,
+    )?
+    let mut input = coreaudio.open_device_on(Capture, Id("pair"), 1, capacity + 2)?
+    start(mut input, mut mic, 48000)?
+    assert(mic.object == 32 && mic.muted == 0x6f757470)
+    let mut played: List[u64] = list.new()
+    let mut recorded: List[u64] = list.new()
+    let mut read_out = 0u64
+    let mut read_in = 0u64
+    let mut pushed = 0u64
+    let mut frames = 0u64
+    let mut pulled = 0u64
+    let mut stats = zeros(40)
+    for step in 0u64 .. 83 {
+        let n = (step * 7919 + 31) % 481
+        let tick = (step * 97 + 11) % 463
+        let want = (step * 37 + 13) % 469
+        let mut block = zeros(n * 8)
+        let mut reply = zeros(want * 4 + 4)
+        list.fill_slice(mut reply, 0, want * 4 + 4, 255)
+        let mut output: List[coreaudio.AudioBuffer] = if split {
+            [buffer(1, tick), buffer(1, tick)]
+        } else {
+            [buffer(2, tick)]
+        }
+        let mut feed: List[coreaudio.AudioBuffer] = [buffer(1, tick), buffer(1, tick)]
+        let fit = order.min(n, capacity - (list.len(played) - read_out))
+        for i in 0u64 .. n {
+            let id = pushed + i + 1
+            let x = sample(id)
+            list.set_word_le(mut block, i * 8, float.to_bits32(x))
+            list.set_word_le(mut block, i * 8 + 4, float.to_bits32(-x * 0.5f32))
+            if i < fit {
+                list.push(mut played, id)
+            }
+        }
+        pushed += n
+        assert(
+            result.unwrap(
+                bound bytes 0 {
+                    coreaudio.push_playback(mut speaker, block)
+                },
+            )
+                == Ok(fit),
+        )
+        if step == 0 {
+            start(mut speaker, mut out, 48000)?
+            assert(
+                out.object
+                    == (
+                        if split {
+                            32u32
+                        } else {
+                            31u32
+                        }
+                    ),
+            )
+            if split {
+                assert(out.muted == 0x696e7074)
+            }
+        }
+        if let Some(mut player) = out.callback {
+            result.unwrap(
+                bound bytes 0 {
+                    coreaudio.render(mut player, out.object, mut output)
+                },
+            )?
+        } else {
+            return Error(InvalidState)
+        }
+        for i in 0u64 .. tick {
+            let mut id = 0u64
+            if read_out < list.len(played) {
+                id = played[read_out]
+                read_out += 1
+            }
+            let left: u32 = list.word_le(
+                output[0].data,
+                i
+                    * (
+                        if split {
+                            4u64
+                        } else {
+                            8u64
+                        }
+                    ),
+            )
+            let right: u32 = if split {
+                list.word_le(output[1].data, i * 4)
+            } else {
+                list.word_le(output[0].data, i * 8 + 4)
+            }
+            assert(left == float.to_bits32(sample(id)))
+            assert(
+                right
+                    == (
+                        if id == 0 {
+                            0u32
+                        } else {
+                            float.to_bits32(-sample(id) * 0.5f32)
+                        }
+                    ),
+            )
+            list.set_word_le(mut feed[0].data, i * 4, left)
+            list.set_word_le(mut feed[1].data, i * 4, right)
+            if list.len(recorded) - read_in < capacity + 2 {
+                list.push(mut recorded, id)
+            }
+        }
+        for plane in output {
+            let at: u64 = int.widen(plane.byte_size)
+            assert(list.word_le(plane.data, at) == 0x13572468u32)
+        }
+        if let Some(mut recorder) = mic.callback {
+            result.unwrap(
+                bound bytes 0 {
+                    coreaudio.capture(mut recorder, 32, feed)
+                },
+            )?
+        } else {
+            return Error(InvalidState)
+        }
+        let expected = order.min(want + 1, list.len(recorded) - read_in)
+        let got = result.unwrap(
+            bound bytes 0 {
+                coreaudio.pull_capture(mut input, mut reply)
+            },
+        )?
+        assert(got == expected)
+        for i in 0u64 .. got {
+            let actual: u32 = list.word_le(reply, i * 4)
+            assert(actual == float.to_bits32(sample(recorded[read_in + i]) * 0.25f32))
+        }
+        if got <= want {
+            assert(list.word_le(reply, got * 4) == 0xffffffffu32)
+        }
+        pulled += want + 1
+        read_in += got
+        frames += tick
+        let s = result.unwrap(
+            bound bytes 0 {
+                coreaudio.device_stats_into(speaker, mut stats)
+            },
+        )?
+        assert(s.callback_frames_total == frames && s.playback_underruns == frames - read_out)
+        assert(s.playback_overruns == pushed - list.len(played))
+        assert(list.word_le(stats, 8) == frames - read_out && list.word_le(stats, 32) == frames)
+        let m = result.unwrap(
+            bound bytes 0 {
+                coreaudio.device_stats_into(input, mut stats)
+            },
+        )?
+        assert(
+            m.callback_frames_total == frames && m.capture_overruns == frames - list.len(recorded),
+        )
+        assert(m.capture_underruns == pulled - read_in)
+    }
+    close(take speaker, mut out)
+    close(take input, mut mic)
+    assert(out.stopped == 1 && out.disposed == 1 && mic.stopped == 1 && mic.disposed == 1)
+    Ok(())
+}
+
+fn one_buffer(channels: u32, frames: u64) -> Bytes {
+    let mut abl = zeros(24)
+    let n: u32 = int.narrow(frames)
+    list.set_word_le(mut abl, 0, 1u32)
+    list.set_word_le(mut abl, 8, channels)
+    list.set_word_le(mut abl, 12, channels * 4 * n)
+    list.set_word_le(mut abl, 16, 1u64)
+    take abl
+}
+
+fn near(pcm: Bytes, offset: u64, expected: f64) noalloc {
+    let actual = float.from_bits32(list.word_le(pcm, offset))
+    assert(float.lt(float.abs(float.widen(actual) * 65536.0 - expected), 0.001))
+}
+
+fn conversion(hz: u64) -> Result[(), coreaudio.Error] {
+    let mut out = bus()
+    let mut mic = bus()
+    let mut speaker = coreaudio.open_device_on(Playback, SystemDefault, 2, 8192)?
+    let mut input = coreaudio.open_device_on(Capture, SystemDefault, 1, 9600)?
+    let mut source = zeros(8192 * 8)
+    for i in 0u64 .. 8192 {
+        let value = sample(i + 1)
+        list.set_word_le(mut source, i * 8, float.to_bits32(value))
+        list.set_word_le(mut source, i * 8 + 4, float.to_bits32(-value))
+    }
+    assert(coreaudio.push_playback(mut speaker, source)? == 8192)
+    start(mut speaker, mut out, hz)?
+    start(mut input, mut mic, hz)?
+    let mut player = option.unwrap(replace(mut out.callback, None))
+    let mut recorder = option.unwrap(replace(mut mic.callback, None))
+    let mut render_buffers = coreaudio.allocate_buffers(player, 300)?
+    let mut record_buffers = coreaudio.allocate_buffers(recorder, 300)?
+    let mut native = zeros(300 * 8)
+    let mut reply = zeros(9600 * 4)
+    let rate: f64 = float.from_int(hz)
+    let mut elapsed = 0u64
+    for k in 0u64 .. 145 {
+        let n = match k {
+            0 => 147u64,
+            1 => 256u64,
+            2 => 281u64,
+            _ => k % 5,
+        }
+        let dst = one_buffer(2, n)
+        let src = one_buffer(1, n)
+        result.unwrap(
+            bound bytes 0 {
+                coreaudio.output_io_proc(
+                    mut player,
+                    31,
+                    dst,
+                    mut render_buffers,
+                    scoped fn(index: u64, data: Bytes) -> bool noalloc {
+                        if index != 0 || list.len(data) != n * 8 {
+                            return false
+                        }
+                        list.copy_from_slice(mut native, 0, data)
+                        true
+                    },
+                )
+            },
+        )?
+        result.unwrap(
+            bound bytes 0 {
+                coreaudio.input_io_proc(
+                    mut recorder,
+                    21,
+                    src,
+                    mut record_buffers,
+                    scoped fn(index: u64, mut data: Bytes, length: u64) -> bool noalloc {
+                        if index != 0 || length != n * 4 {
+                            return false
+                        }
+                        for j in 0u64 .. n {
+                            list.set_word_le(
+                                mut data,
+                                j * 4,
+                                float.to_bits32(sample(elapsed + j + 1)),
+                            )
+                        }
+                        true
+                    },
+                )
+            },
+        )?
+        for i in 0u64 .. n {
+            let t: f64 = float.from_int(elapsed + i + 1)
+            let ramp = t * 48000.0 / rate - 1.0
+            let value = if hz == 48000 {
+                t
+            } else if float.lt(ramp, 0.0) {
+                0.0
+            } else {
+                ramp
+            }
+            near(native, i * 8, value)
+            near(native, i * 8 + 4, -value)
+        }
+        elapsed += n
+    }
+    let frames = elapsed * 48000 / hz
+    assert(coreaudio.device_stats(speaker).callback_frames_total == frames)
+    assert(coreaudio.device_stats(input).callback_frames_total == frames)
+    assert(coreaudio.pull_capture(mut input, mut reply)? == frames)
+    for i in 0u64 .. frames {
+        let t: f64 = float.from_int(i + 1)
+        near(reply, i * 4, t * rate / 48000.0)
+    }
+    let mut bad = one_buffer(1, 23)
+    list.set_word_le(mut bad, 16, 0u64)
+    assert(
+        coreaudio.input_io_proc(
+            mut recorder,
+            21,
+            bad,
+            mut record_buffers,
+            scoped fn(_index: u64, mut _data: Bytes, _length: u64) -> bool noalloc {
+                assert(false)
+                false
+            },
+        )
+            == Error(BadProperty),
+    )
+    assert(coreaudio.device_state(input) == Lost)
+    out.callback = Some(take player)
+    mic.callback = Some(take recorder)
+    close(take speaker, mut out)
+    close(take input, mut mic)
+    Ok(())
+}
+
+@test
+fn hal_loopback() -> Result[(), coreaudio.Error] {
+    let l = coreaudio.list_playback_devices(1, read)?
+    assert(
+        l.total_found == 2
+            && l.truncated
+            && l.devices[0].id == "speaker"
+            && l.devices[0].is_default,
+    )
+    let r = coreaudio.list_capture_devices(64, read)?
+    assert(
+        r.total_found == 2 && !r.truncated && r.devices[0].id == "mic" && r.devices[0].is_default,
+    )
+    assert(r.devices[1].name == "Desk" && r.devices[1].id == "pair" && !r.devices[1].is_default)
+    assert(r.devices[1].channels == 2 && r.devices[1].sample_rate == 48000)
+    for capacity in [1u64, 17u64, 241u64, 8192u64] {
+        loopback(capacity, capacity % 2 == 1)?
+    }
+    for hz in [8000u64, 44100u64, 48000u64, 96000u64, 192000u64] {
+        conversion(hz)?
+    }
+    let mut dev = coreaudio.open_device_on(Playback, Id("pair"), 2, 8192)?
+    let mut b = bus()
+    let refused = coreaudio.start_device(
+        mut dev,
+        scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
+            let mut raw = read(p)?
+            if p.selector == 0x73666d74 {
+                list.set_word_le(mut raw, 12, 12u32)
+            }
+            Ok(take raw)
+        },
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
+            operate(mut b, take op)
+        },
+    )
+    assert(refused == Error(UnsupportedFormat) && option.is_none(b.callback))
+    b.start_error = true
+    assert(start(mut dev, mut b, 48000) == Error(BackendError(-99)))
+    assert(b.disposed == 1 && b.stopped == 0)
+    b.start_error = false
+    start(mut dev, mut b, 48000)?
+    assert(coreaudio.refresh_device(mut dev, read) == Running)
+    assert(coreaudio.push_playback(mut dev, b"abcdefgh") == Ok(1))
+    assert(
+        coreaudio.refresh_device(
+            mut dev,
+            scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
+                properties(p, 48000, false)
+            },
+        )
+            == Lost,
+    )
+    assert(start(mut dev, mut b, 48000) == Error(InvalidState))
+    let mut silent: List[coreaudio.AudioBuffer] = [buffer(1, 1), buffer(1, 1)]
+    if let Some(mut stale) = b.callback {
+        list.set_word_le(mut silent[0].data, 0, 55u32)
+        assert(coreaudio.render(mut stale, 32, mut silent) == Error(Missing))
+        assert(list.word_le(silent[0].data, 0) == 0u32)
+    }
+    b.dispose_error = true
+    assert(stop(mut dev, mut b) == Error(BackendError(-77)))
+    assert(coreaudio.device_state(dev) == Lost)
+    b.dispose_error = false
+    stop(mut dev, mut b)?
+    start(mut dev, mut b, 48000)?
+    let mut bad: List[coreaudio.AudioBuffer] = [buffer(1, 2), buffer(1, 1)]
+    if let Some(mut io) = b.callback {
+        coreaudio.render(mut io, 32, mut silent)?
+        assert(list.word_le(silent[0].data, 0) == 0u32)
+        assert(coreaudio.device_stats(dev).playback_underruns == 1)
+        assert(coreaudio.render(mut io, 32, mut bad) == Error(BadProperty))
+    } else {
+        return Error(InvalidState)
+    }
+    assert(coreaudio.device_state(dev) == Lost)
+    close(take dev, mut b)
+    assert(b.disposed == 3 && b.stopped == 2)
+    let mut wrong = coreaudio.open_device_on(Capture, Id("speaker"), 1, 9600)?
+    assert(start(mut wrong, mut b, 48000) == Error(Missing))
+    close(take wrong, mut b)
+    Ok(())
+}

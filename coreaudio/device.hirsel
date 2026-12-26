@@ -1,0 +1,362 @@
+pub type DeviceStats: key + send {
+    playback_overruns: u64,
+    playback_underruns: u64,
+    capture_overruns: u64,
+    capture_underruns: u64,
+    callback_frames_total: u64,
+}
+
+type Frame: key + send {
+    left: u32,
+    right: u32,
+}
+
+type Pipe: send = Writer(Sender[Frame]) | ReaderEnd(Receiver[Frame])
+
+type Progress: key + shareable + send {
+    frames: u64,
+    missed: u64,
+}
+
+type CallbackEnd: send {
+    pcm: Pipe,
+    report: Latest[Progress],
+    slots: List[Arc[Progress]],
+    lost: Sender[()],
+    halt: Receiver[()],
+}
+
+type Session: send {
+    pcm: Pipe,
+    callback: Option[CallbackEnd],
+    reports: Latest[Progress],
+    lost: Receiver[()],
+    halt: Sender[()],
+    stats: DeviceStats,
+}
+
+pub opaque type IOProc: send {
+    route: Route,
+    port: CallbackEnd,
+    progress: Progress,
+    phase: u64,
+    previous: Frame,
+    current: Frame,
+    lost: bool,
+}
+
+pub type Control =
+    CreateIOProcID(u32, IOProc)
+    | SetPropertyData(Property, Bytes)
+    | Start(u32, u64)
+    | Stop(u32, u64)
+    | DestroyIOProcID(u32, u64)
+
+pub opaque type Device: send {
+    mode: DeviceMode,
+    target: DeviceTarget,
+    capacity: u64,
+    session: Session,
+    state: DeviceState,
+    object: u32,
+    proc_id: u64,
+    started: bool,
+    route: Option[Route],
+    uid: String,
+}
+
+fn session(mode: DeviceMode, capacity: u64) -> Session {
+    let (take tx, take rx): (Sender[Frame], Receiver[Frame]) = channel.new(capacity)
+    let zero = Progress(frames: 0, missed: 0)
+    let slots: List[Arc[Progress]] = [arc.new(zero), arc.new(zero), arc.new(zero)]
+    let reports = latest.new(arc.share(slots[0]))
+    let (take lost, take loss): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take halt, take signal): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut app: Pipe = Writer(take tx)
+    let mut io: Pipe = ReaderEnd(take rx)
+    if mode == Capture {
+        let temp = replace(mut app, take io)
+        io = take temp
+    }
+    Session(
+        pcm: take app,
+        callback: Some(CallbackEnd(
+            pcm: take io,
+            report: latest.handle(reports),
+            slots: take slots,
+            lost: take lost,
+            halt: take signal,
+        )),
+        reports: take reports,
+        lost: take loss,
+        halt: take halt,
+        stats: DeviceStats(
+            playback_overruns: 0,
+            playback_underruns: 0,
+            capture_overruns: 0,
+            capture_underruns: 0,
+            callback_frames_total: 0,
+        ),
+    )
+}
+
+pub fn open_device_on(
+    mode: DeviceMode,
+    take target: DeviceTarget,
+    channels: u64,
+    ring_frames: u64,
+) -> Result[Device, Error] {
+    if ring_frames == 0
+        || ring_frames > 65536
+        || (mode == Capture && channels != 1)
+        || (mode == Playback && channels != 2) {
+        return Error(BadArg)
+    }
+    if let Id(uid) = target {
+        if uid == "" || list.len(string.as_bytes(uid)) > 1024 {
+            return Error(BadArg)
+        }
+    }
+    Ok(Device(
+        mode: mode,
+        target: take target,
+        capacity: ring_frames,
+        session: session(mode, ring_frames),
+        state: Stopped,
+        object: 0,
+        proc_id: 0,
+        started: false,
+        route: None,
+        uid: "",
+    ))
+}
+
+pub fn device_state(dev: Device) -> DeviceState noalloc {
+    if channel.depth(dev.session.lost) != 0 {
+        Lost
+    } else {
+        dev.state
+    }
+}
+
+pub fn disconnect(mut io: IOProc) noalloc {
+    if !io.lost {
+        io.lost = true
+        let _ = channel.try_send(io.port.lost, ())
+    }
+}
+
+fn inactive(io: IOProc, object: u32) -> bool noalloc {
+    if io.lost || object != io.route.object {
+        return true
+    }
+    match channel.try_receive(io.port.halt) {
+        Error(Empty) => false,
+        _ => true,
+    }
+}
+
+fn invalidate(mut dev: Device) noalloc {
+    dev.state = Lost
+    let _ = channel.try_send(dev.session.halt, ())
+}
+
+fn detach(
+    mut dev: Device,
+    control: scoped fn(take Control) -> Result[u64, Error],
+) -> Result[(), Error] {
+    if dev.proc_id == 0 {
+        return Ok(())
+    }
+    invalidate(mut dev)
+    if dev.started && result.is_ok(control(Stop(dev.object, dev.proc_id))) {
+        dev.started = false
+    }
+    let _ = control(DestroyIOProcID(dev.object, dev.proc_id))?
+    dev.proc_id = 0
+    dev.started = false
+    dev.route = None
+    dev.uid = ""
+    Ok(())
+}
+
+pub fn stop_device(
+    mut dev: Device,
+    control: scoped fn(take Control) -> Result[u64, Error],
+) -> Result[(), Error] {
+    detach(mut dev, control)?
+    dev.session = session(dev.mode, dev.capacity)
+    dev.state = Stopped
+    Ok(())
+}
+
+pub fn close_device(
+    take dev: Device,
+    control: scoped fn(take Control) -> Result[u64, Error],
+) -> Result[(), (Error, Device)] {
+    let mut owned = take dev
+    match detach(mut owned, control) {
+        Ok(()) => Ok(()),
+        Error(e) => Error((e, take owned)),
+    }
+}
+
+fn attach(
+    mut dev: Device,
+    route: Route,
+    control: scoped fn(take Control) -> Result[u64, Error],
+) -> Result[(), Error] {
+    let Some(take port) = replace(mut dev.session.callback, None) else {
+        return Error(InvalidState)
+    }
+    let zero = Frame(left: 0, right: 0)
+    let io = IOProc(
+        route: route,
+        port: take port,
+        progress: Progress(frames: 0, missed: 0),
+        phase: 0,
+        previous: zero,
+        current: zero,
+        lost: false,
+    )
+    dev.proc_id = control(CreateIOProcID(route.object, take io))?
+    if dev.proc_id == 0 {
+        return Error(BadProperty)
+    }
+    if route.other_streams > 0 {
+        let opposite = if dev.mode == Playback {
+            INPUT
+        } else {
+            OUTPUT
+        }
+        let mut usage: Bytes = list.with_capacity(12 + route.other_streams * 4)
+        list.put_word_le(mut usage, dev.proc_id)
+        let count: u32 = int.narrow(route.other_streams)
+        list.put_word_le(mut usage, count)
+        list.fill(mut usage, route.other_streams * 4, 0)
+        let addr = property(route.object, STREAM_USAGE, opposite)
+        let _ = control(SetPropertyData(addr, take usage))?
+    }
+    let _ = control(Start(route.object, dev.proc_id))?
+    dev.started = true
+    dev.state = Running
+    Ok(())
+}
+
+pub fn start_device(
+    mut dev: Device,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+    control: scoped fn(take Control) -> Result[u64, Error],
+) -> Result[(), Error] {
+    if device_state(dev) != Stopped {
+        return Error(InvalidState)
+    }
+    let endpoint = resolve(dev.mode, dev.target, read)?
+    let route = negotiate(dev.mode, endpoint, read)?
+    dev.object = route.object
+    dev.route = Some(route)
+    let DeviceInfo(id: take uid, ..) = take endpoint
+    dev.uid = take uid
+    match attach(mut dev, route, control) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            stop_device(mut dev, control)?
+            Error(e)
+        },
+    }
+}
+
+fn current_route(
+    dev: Device,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[bool, Error] {
+    let endpoint = resolve(dev.mode, dev.target, read)?
+    if endpoint.id != dev.uid || endpoint.object != dev.object {
+        return Ok(false)
+    }
+    let route = negotiate(dev.mode, endpoint, read)?
+    Ok(dev.route == Some(route))
+}
+
+pub fn refresh_device(
+    mut dev: Device,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> DeviceState {
+    if device_state(dev) == Running {
+        if current_route(dev, read) != Ok(true) {
+            invalidate(mut dev)
+        }
+    }
+    device_state(dev)
+}
+
+pub fn push_playback(mut dev: Device, pcm: Bytes) -> Result[u64, Error] noalloc {
+    if list.len(pcm) % 8 != 0 || dev.mode != Playback {
+        return Error(BadArg)
+    }
+    if device_state(dev) == Lost {
+        return Error(Missing)
+    }
+    let Writer(tx) = dev.session.pcm else {
+        return Error(InvalidState)
+    }
+    let n = list.len(pcm) / 8
+    let mut accepted = 0u64
+    for i in 0u64 .. n {
+        let frame = Frame(left: list.word_le(pcm, i * 8), right: list.word_le(pcm, i * 8 + 4))
+        if result.is_err(channel.try_send(tx, frame)) {
+            break
+        }
+        accepted += 1
+    }
+    dev.session.stats.playback_overruns += n - accepted
+    Ok(accepted)
+}
+
+pub fn pull_capture(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] noalloc {
+    if list.len(pcm) % 4 != 0 || dev.mode != Capture {
+        return Error(BadArg)
+    }
+    if device_state(dev) != Running {
+        return Error(InvalidState)
+    }
+    let ReaderEnd(rx) = dev.session.pcm else {
+        return Error(InvalidState)
+    }
+    let n = list.len(pcm) / 4
+    let mut got = 0u64
+    for i in 0u64 .. n {
+        let Ok(frame) = channel.try_receive(rx) else {
+            break
+        }
+        list.set_word_le(mut pcm, i * 4, frame.left)
+        got += 1
+    }
+    dev.session.stats.capture_underruns += n - got
+    Ok(got)
+}
+
+pub fn device_stats(dev: Device) -> DeviceStats noalloc {
+    let tick = latest.read(dev.session.reports)
+    let mut stats = dev.session.stats
+    stats.callback_frames_total = tick.frames
+    if dev.mode == Capture {
+        stats.capture_overruns = tick.missed
+    } else {
+        stats.playback_underruns = tick.missed
+    }
+    stats
+}
+
+pub fn device_stats_into(dev: Device, mut buf: Bytes) -> Result[DeviceStats, Error] noalloc {
+    if list.len(buf) < 40 {
+        return Error(BadArg)
+    }
+    let s = device_stats(dev)
+    list.set_word_le(mut buf, 0, s.playback_overruns)
+    list.set_word_le(mut buf, 8, s.playback_underruns)
+    list.set_word_le(mut buf, 16, s.capture_overruns)
+    list.set_word_le(mut buf, 24, s.capture_underruns)
+    list.set_word_le(mut buf, 32, s.callback_frames_total)
+    Ok(s)
+}

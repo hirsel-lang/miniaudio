@@ -1,0 +1,380 @@
+pub const SAMPLE_RATE: u64 = 48000
+
+pub const MAX_DEVICES: u64 = 64
+
+pub const MAX_STREAMS: u64 = 64
+
+pub const MAX_PERIOD: u64 = 16384
+
+pub type DeviceMode: key + send = Playback | Capture
+
+pub type DeviceTarget: send = SystemDefault | Id(String)
+
+pub type DeviceState: key + send = Stopped | Running | Lost
+
+pub type Error: key =
+    BadArg
+    | InvalidState
+    | Missing
+    | BadProperty
+    | UnsupportedFormat
+    | BackendError(i32)
+
+pub type DeviceInfo {
+    id: String,
+    name: String,
+    is_default: bool,
+    channels: u64,
+    sample_rate: u64,
+    object: u32,
+}
+
+pub type DeviceList {
+    devices: List[DeviceInfo],
+    total_found: u64,
+    truncated: bool,
+}
+
+pub const SYSTEM: u32 = 1
+
+pub const GLOBAL: u32 = 0x676c6f62
+
+pub const INPUT: u32 = 0x696e7074
+
+pub const OUTPUT: u32 = 0x6f757470
+
+pub const DEVICES: u32 = 0x64657623
+
+pub const DEFAULT_INPUT: u32 = 0x64496e20
+
+pub const DEFAULT_OUTPUT: u32 = 0x644f7574
+
+pub const DEVICE_UID: u32 = 0x75696420
+
+pub const NAME: u32 = 0x6c6e616d
+
+pub const ALIVE: u32 = 0x6c69766e
+
+pub const NOMINAL_RATE: u32 = 0x6e737274
+
+pub const STREAM_CONFIGURATION: u32 = 0x736c6179
+
+pub const STREAMS: u32 = 0x73746d23
+
+pub const VIRTUAL_FORMAT: u32 = 0x73666d74
+
+pub const STREAM_USAGE: u32 = 0x73757365
+
+pub type Property: key {
+    object: u32,
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
+
+pub type PropertyCall =
+    AudioObjectGetPropertyDataSize(Property)
+    | AudioObjectGetPropertyData(Property)
+    | CFStringGetCString(u64, u32)
+    | CFRelease(u64)
+
+pub fn read_property(
+    address: Property,
+    call: scoped fn(PropertyCall, mut Bytes) -> Result[u64, Error],
+) -> Result[Bytes, Error] {
+    let mut empty: Bytes = list.new()
+    let size = call(AudioObjectGetPropertyDataSize(address), mut empty)?
+    let text = address.selector == DEVICE_UID || address.selector == NAME
+    if size > 16384 || (text && size != 8) {
+        return Error(BadProperty)
+    }
+    if size == 0 {
+        return Ok(list.new())
+    }
+    let mut raw: Bytes = list.with_capacity(size)
+    list.fill(mut raw, size, 0)
+    let mut utf8: Bytes = list.new()
+    if text {
+        list.fill(mut utf8, 1025, 255)
+    }
+    let written = call(AudioObjectGetPropertyData(address), mut raw)?
+    if written > size || (text && written != 8) || list.len(raw) != size {
+        return Error(BadProperty)
+    }
+    if !text {
+        list.truncate(mut raw, written)
+        return Ok(take raw)
+    }
+    let reference: u64 = list.word_le(raw, 0)
+    if reference == 0 {
+        return Error(BadProperty)
+    }
+    let converted = call(CFStringGetCString(reference, 0x08000100), mut utf8)
+    let _ = call(CFRelease(reference), mut empty)?
+    if converted? == 0 {
+        return Error(BadProperty)
+    }
+    for i in 0u64 .. list.len(utf8) {
+        if utf8[i] == 0 {
+            list.truncate(mut utf8, i)
+            return Ok(take utf8)
+        }
+    }
+    Error(BadProperty)
+}
+
+fn property(object: u32, selector: u32, scope: u32) -> Property noalloc {
+    Property(object: object, selector: selector, scope: scope, element: 0)
+}
+
+fn scope_of(mode: DeviceMode) -> u32 noalloc {
+    if mode == Capture {
+        INPUT
+    } else {
+        OUTPUT
+    }
+}
+
+fn scalar(data: Bytes) -> Result[u32, Error] noalloc {
+    if list.len(data) != 4 {
+        return Error(BadProperty)
+    }
+    Ok(list.word_le(data, 0))
+}
+
+fn text_property(take data: Bytes) -> Result[String, Error] {
+    if list.is_empty(data) || list.len(data) > 1024 {
+        return Error(BadProperty)
+    }
+    for ch in data {
+        if ch == 0 {
+            return Error(BadProperty)
+        }
+    }
+    match string.from_utf8(take data) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(BadProperty),
+    }
+}
+
+fn rate_of(raw: Bytes) -> Result[u64, Error] noalloc {
+    if list.len(raw) != 8 {
+        return Error(BadProperty)
+    }
+    let hz = float.from_bits64(list.word_le(raw, 0))
+    if !float.ge(hz, 8000.0) || !float.le(hz, 192000.0) || !float.eq(float.floor(hz), hz) {
+        return Error(UnsupportedFormat)
+    }
+    let converted: Result[u64, FloatError] = float.to_int(hz)
+    let Ok(rate) = converted else {
+        return Error(UnsupportedFormat)
+    }
+    Ok(rate)
+}
+
+type Layout: key + send {
+    count: u64,
+    widths: Inline[u32, 64],
+    channels: u64,
+}
+
+fn layout(data: Bytes) -> Result[Layout, Error] noalloc {
+    if list.len(data) < 4 {
+        return Error(BadProperty)
+    }
+    let count: u32 = list.word_le(data, 0)
+    let n: u64 = int.widen(count)
+    if n > MAX_STREAMS || (n > 0 && list.len(data) != 8 + n * 16) {
+        return Error(BadProperty)
+    }
+    let mut out = Layout(count: n, widths: [0u32; 64], channels: 0)
+    for i in 0u64 .. n {
+        let c: u32 = list.word_le(data, 8 + i * 16)
+        if c == 0 || c > 64 {
+            return Error(BadProperty)
+        }
+        out.widths[i] = c
+        out.channels += int.widen(c)
+        if out.channels > 64 {
+            return Error(UnsupportedFormat)
+        }
+    }
+    Ok(out)
+}
+
+fn default_object(
+    mode: DeviceMode,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[u32, Error] {
+    let selector = if mode == Capture {
+        DEFAULT_INPUT
+    } else {
+        DEFAULT_OUTPUT
+    }
+    scalar(read(property(SYSTEM, selector, GLOBAL))?)
+}
+
+fn describe(
+    object: u32,
+    scope: u32,
+    default_id: u32,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceInfo, Error] {
+    if object == 0 || scalar(read(property(object, ALIVE, GLOBAL))?)? == 0 {
+        return Error(Missing)
+    }
+    let config = layout(read(property(object, STREAM_CONFIGURATION, scope))?)?
+    if config.channels == 0 {
+        return Error(Missing)
+    }
+    let id = text_property(read(property(object, DEVICE_UID, GLOBAL))?)?
+    let name = match read(property(object, NAME, GLOBAL)) {
+        Ok(take raw) => match text_property(take raw) {
+            Ok(take s) => take s,
+            Error(_) => "",
+        },
+        Error(_) => "",
+    }
+    let rate = rate_of(read(property(object, NOMINAL_RATE, GLOBAL))?)?
+    Ok(DeviceInfo(
+        id: take id,
+        name: take name,
+        object: object,
+        is_default: object == default_id,
+        channels: config.channels,
+        sample_rate: rate,
+    ))
+}
+
+fn objects(read: scoped fn(Property) -> Result[Bytes, Error]) -> Result[Bytes, Error] {
+    let ids = read(property(SYSTEM, DEVICES, GLOBAL))?
+    if list.len(ids) % 4 != 0 || list.len(ids) > 4096 * 4 {
+        return Error(BadProperty)
+    }
+    Ok(take ids)
+}
+
+pub fn enumerate_devices(
+    mode: DeviceMode,
+    limit: u64,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceList, Error] {
+    if limit > MAX_DEVICES {
+        return Error(BadArg)
+    }
+    let default_id = default_object(mode, read)?
+    let ids = objects(read)?
+    let mut found = DeviceList(devices: list.with_capacity(limit), total_found: 0, truncated: false)
+    for i in 0u64 .. list.len(ids) / 4 {
+        let object: u32 = list.word_le(ids, i * 4)
+        if let Ok(take info) = describe(object, scope_of(mode), default_id, read) {
+            found.total_found += 1
+            if list.len(found.devices) < limit {
+                list.push(mut found.devices, take info)
+            } else {
+                found.truncated = true
+            }
+        }
+    }
+    Ok(take found)
+}
+
+pub fn list_playback_devices(
+    limit: u64,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceList, Error] {
+    enumerate_devices(Playback, limit, read)
+}
+
+pub fn list_capture_devices(
+    limit: u64,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceList, Error] {
+    enumerate_devices(Capture, limit, read)
+}
+
+fn resolve(
+    mode: DeviceMode,
+    target: DeviceTarget,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceInfo, Error] {
+    match target {
+        SystemDefault => {
+            let id = default_object(mode, read)?
+            describe(id, scope_of(mode), id, read)
+        },
+        Id(uid) => {
+            let ids = objects(read)?
+            for i in 0u64 .. list.len(ids) / 4 {
+                let object: u32 = list.word_le(ids, i * 4)
+                if let Ok(take info) = describe(object, scope_of(mode), 0, read) {
+                    if info.id == uid {
+                        return Ok(take info)
+                    }
+                }
+            }
+            Error(Missing)
+        },
+    }
+}
+
+type Route: key + send {
+    object: u32,
+    rate: u64,
+    shape: Layout,
+    other_streams: u64,
+}
+
+fn validate_format(raw: Bytes, rate: u64, width: u32) -> Result[(), Error] noalloc {
+    if list.len(raw) != 40 {
+        return Error(BadProperty)
+    }
+    let format: u32 = list.word_le(raw, 8)
+    let flags: u32 = list.word_le(raw, 12)
+    let stride = width * 4
+    if rate_of(list.slice(raw, 0, 8))? != rate
+        || format != 0x6c70636d
+        || (flags != 9 && !(flags == 41 && width == 1))
+        || list.word_le(raw, 16) != stride
+        || list.word_le(raw, 20) != 1u32
+        || list.word_le(raw, 24) != stride
+        || list.word_le(raw, 28) != width
+        || list.word_le(raw, 32) != 32u32 {
+        return Error(UnsupportedFormat)
+    }
+    Ok(())
+}
+
+fn negotiate(
+    mode: DeviceMode,
+    endpoint: DeviceInfo,
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[Route, Error] {
+    let object = endpoint.object
+    let scope = scope_of(mode)
+    let shape = layout(read(property(object, STREAM_CONFIGURATION, scope))?)?
+    let streams = read(property(object, STREAMS, scope))?
+    if shape.channels != endpoint.channels || list.len(streams) != shape.count * 4 {
+        return Error(BadProperty)
+    }
+    for i in 0u64 .. shape.count {
+        let id: u32 = list.word_le(streams, i * 4)
+        let raw = read(property(id, VIRTUAL_FORMAT, GLOBAL))?
+        validate_format(raw, endpoint.sample_rate, shape.widths[i])?
+    }
+    let other = if mode == Capture {
+        OUTPUT
+    } else {
+        INPUT
+    }
+    let unused = read(property(object, STREAMS, other))?
+    if list.len(unused) % 4 != 0 || list.len(unused) > MAX_STREAMS * 4 {
+        return Error(BadProperty)
+    }
+    Ok(Route(
+        object: object,
+        rate: endpoint.sample_rate,
+        shape: shape,
+        other_streams: list.len(unused) / 4,
+    ))
+}

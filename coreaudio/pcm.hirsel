@@ -1,0 +1,269 @@
+pub type AudioBuffer {
+    channels: u32,
+    byte_size: u32,
+    data: Bytes,
+}
+
+pub fn allocate_buffers(io: IOProc, max_frames: u64) -> Result[List[AudioBuffer], Error] {
+    if max_frames == 0 || max_frames > MAX_PERIOD {
+        return Error(BadArg)
+    }
+    let shape = io.route.shape
+    let mut buffers: List[AudioBuffer] = list.with_capacity(shape.count)
+    for i in 0u64 .. shape.count {
+        let channels = shape.widths[i]
+        let width: u64 = int.widen(channels)
+        let capacity = max_frames * width * 4
+        let mut data: Bytes = list.with_capacity(capacity)
+        list.fill(mut data, capacity, 0)
+        list.push(mut buffers, AudioBuffer(channels: channels, byte_size: 0, data: take data))
+    }
+    Ok(take buffers)
+}
+
+fn bind_period(
+    mut io: IOProc,
+    object: u32,
+    abl: Bytes,
+    mut buffers: List[AudioBuffer],
+) -> Result[(), Error] noalloc {
+    if inactive(io, object) {
+        disconnect(mut io)
+        return Error(Missing)
+    }
+    let count = io.route.shape.count
+    if list.len(abl) != 8 + count * 16 || list.len(buffers) != count {
+        disconnect(mut io)
+        return Error(BadProperty)
+    }
+    let n: u32 = list.word_le(abl, 0)
+    if int.widen(n) != count {
+        disconnect(mut io)
+        return Error(BadProperty)
+    }
+    for i in 0u64 .. count {
+        let at = 8 + i * 16
+        let channels: u32 = list.word_le(abl, at)
+        let size: u32 = list.word_le(abl, at + 4)
+        let data: u64 = list.word_le(abl, at + 8)
+        if channels != buffers[i].channels || (size != 0 && data == 0) {
+            disconnect(mut io)
+            return Error(BadProperty)
+        }
+        buffers[i].byte_size = size
+    }
+    if result.is_err(period(io.route.shape, buffers)) {
+        disconnect(mut io)
+        return Error(BadProperty)
+    }
+    Ok(())
+}
+
+pub fn input_io_proc(
+    mut io: IOProc,
+    object: u32,
+    abl: Bytes,
+    mut buffers: List[AudioBuffer],
+    load: scoped fn(u64, mut Bytes, u64) -> bool noalloc,
+) -> Result[(), Error] noalloc {
+    bind_period(mut io, object, abl, mut buffers)?
+    for i in 0u64 .. list.len(buffers) {
+        let size: u64 = int.widen(buffers[i].byte_size)
+        if size > 0 && !load(i, mut buffers[i].data, size) {
+            disconnect(mut io)
+            return Error(BadProperty)
+        }
+    }
+    capture(mut io, object, buffers)
+}
+
+pub fn output_io_proc(
+    mut io: IOProc,
+    object: u32,
+    abl: Bytes,
+    mut buffers: List[AudioBuffer],
+    store: scoped fn(u64, Bytes) -> bool noalloc,
+) -> Result[(), Error] noalloc {
+    bind_period(mut io, object, abl, mut buffers)?
+    render(mut io, object, mut buffers)?
+    for i in 0u64 .. list.len(buffers) {
+        let size: u64 = int.widen(buffers[i].byte_size)
+        if size > 0 && !store(i, list.slice(buffers[i].data, 0, size)) {
+            disconnect(mut io)
+            return Error(BadProperty)
+        }
+    }
+    Ok(())
+}
+
+fn publish(mut port: CallbackEnd, tick: Progress) noalloc {
+    for i in 0u64 .. 3 {
+        if let Some(()) = arc.with_unique(
+            mut port.slots[i],
+            scoped fn(mut slot: Progress) noalloc {
+                slot = tick
+            },
+        ) {
+            latest.publish(port.report, arc.share(port.slots[i]))
+            return
+        }
+    }
+}
+
+fn period(shape: Layout, buffers: List[AudioBuffer]) -> Result[u64, Error] noalloc {
+    if list.len(buffers) != shape.count {
+        return Error(BadProperty)
+    }
+    let mut frames = 0u64
+    for i in 0u64 .. shape.count {
+        let b = buffers[i]
+        let n: u64 = int.widen(b.byte_size)
+        if b.channels != shape.widths[i] || n > list.len(b.data) {
+            return Error(BadProperty)
+        }
+        let stride: u64 = int.widen(b.channels * 4)
+        if n % stride != 0 || n / stride > MAX_PERIOD || (i != 0 && n / stride != frames) {
+            return Error(BadProperty)
+        }
+        frames = n / stride
+    }
+    Ok(frames)
+}
+
+fn average(a: u32, b: u32) -> u32 noalloc {
+    float.to_bits32(float.from_bits32(a) * 0.5f32 + float.from_bits32(b) * 0.5f32)
+}
+
+fn interpolate(a: u32, b: u32, pos: u64, total: u64) -> u32 noalloc {
+    if pos == 0 {
+        return a
+    }
+    if pos == total {
+        return b
+    }
+    let x: f32 = float.from_int(pos)
+    let y: f32 = float.from_int(total)
+    let t = x / y
+    float.to_bits32(float.from_bits32(a) * (1.0f32 - t) + float.from_bits32(b) * t)
+}
+
+fn next_frame(rx: Receiver[Frame], mut progress: Progress) -> Frame noalloc {
+    progress.frames += 1
+    match channel.try_receive(rx) {
+        Ok(f) => f,
+        Error(_) => {
+            progress.missed += 1
+            Frame(left: 0, right: 0)
+        },
+    }
+}
+
+fn output_frame(mut io: IOProc, rx: Receiver[Frame]) -> Frame noalloc {
+    let rate = io.route.rate
+    if rate == SAMPLE_RATE {
+        return next_frame(rx, mut io.progress)
+    }
+    io.phase += SAMPLE_RATE
+    while io.phase >= rate {
+        io.phase -= rate
+        io.previous = io.current
+        io.current = next_frame(rx, mut io.progress)
+    }
+    Frame(
+        left: interpolate(io.previous.left, io.current.left, io.phase, rate),
+        right: interpolate(io.previous.right, io.current.right, io.phase, rate),
+    )
+}
+
+fn offset(buffer: AudioBuffer, frame: u64) -> u64 noalloc {
+    let width: u64 = int.widen(buffer.channels)
+    frame * width * 4
+}
+
+fn write_output(mut buffers: List[AudioBuffer], i: u64, f: Frame) noalloc {
+    let at = offset(buffers[0], i)
+    if buffers[0].channels >= 2 {
+        list.set_word_le(mut buffers[0].data, at, f.left)
+        list.set_word_le(mut buffers[0].data, at + 4, f.right)
+    } else if list.len(buffers) >= 2 {
+        let right = offset(buffers[1], i)
+        list.set_word_le(mut buffers[0].data, at, f.left)
+        list.set_word_le(mut buffers[1].data, right, f.right)
+    } else {
+        list.set_word_le(mut buffers[0].data, at, average(f.left, f.right))
+    }
+}
+
+pub fn render(
+    mut io: IOProc,
+    object: u32,
+    mut buffers: List[AudioBuffer],
+) -> Result[(), Error] noalloc {
+    for i in 0u64 .. list.len(buffers) {
+        let size: u64 = int.widen(buffers[i].byte_size)
+        let n = order.min(size, list.len(buffers[i].data))
+        list.fill_slice(mut buffers[i].data, 0, n, 0)
+    }
+    if inactive(io, object) {
+        disconnect(mut io)
+        return Error(Missing)
+    }
+    let Ok(n) = period(io.route.shape, buffers) else {
+        disconnect(mut io)
+        return Error(BadProperty)
+    }
+    let ReaderEnd(rx) = io.port.pcm else {
+        return Error(InvalidState)
+    }
+    for i in 0u64 .. n {
+        let frame = output_frame(mut io, rx)
+        write_output(mut buffers, i, frame)
+    }
+    publish(mut io.port, io.progress)
+    Ok(())
+}
+
+fn read_input(buffers: List[AudioBuffer], i: u64) -> u32 noalloc {
+    let at = offset(buffers[0], i)
+    let first: u32 = list.word_le(buffers[0].data, at)
+    if buffers[0].channels >= 2 {
+        average(first, list.word_le(buffers[0].data, at + 4))
+    } else if list.len(buffers) >= 2 {
+        average(first, list.word_le(buffers[1].data, offset(buffers[1], i)))
+    } else {
+        first
+    }
+}
+
+pub fn capture(
+    mut io: IOProc,
+    object: u32,
+    buffers: List[AudioBuffer],
+) -> Result[(), Error] noalloc {
+    if inactive(io, object) {
+        disconnect(mut io)
+        return Error(Missing)
+    }
+    let Ok(n) = period(io.route.shape, buffers) else {
+        disconnect(mut io)
+        return Error(BadProperty)
+    }
+    let Writer(tx) = io.port.pcm else {
+        return Error(InvalidState)
+    }
+    for i in 0u64 .. n {
+        let input = read_input(buffers, i)
+        io.phase += SAMPLE_RATE
+        while io.phase >= io.route.rate {
+            io.phase -= io.route.rate
+            let sample = interpolate(io.current.left, input, SAMPLE_RATE - io.phase, SAMPLE_RATE)
+            io.progress.frames += 1
+            if result.is_err(channel.try_send(tx, Frame(left: sample, right: 0))) {
+                io.progress.missed += 1
+            }
+        }
+        io.current.left = input
+    }
+    publish(mut io.port, io.progress)
+    Ok(())
+}
