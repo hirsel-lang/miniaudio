@@ -13,7 +13,6 @@ pub type Error: send =
     | InvalidState
     | MissingDevice
     | Disconnected
-    | SocketError(NetError)
     | ServiceError(i32)
     | EventLoss
     | BackendError

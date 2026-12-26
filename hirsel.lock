@@ -44,6 +44,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/miniaudio@1", "hirsel.ai/sound@1", "std@1"],
         )),
+        ("local/discovery@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "discovery",
+            ),
+            edges: ["hirsel.ai/miniaudio@1", "std@1"],
+        )),
         ("local/synthmark@1", LockRow(
             kind: Member(
                 version: "1.0.0",

@@ -6,7 +6,7 @@
 # the graph listens in libpipewire's system directory, /run/pipewire: create it,
 # owned by the current user, on a machine where no other server uses it.
 set -euo pipefail
-if [[ -z ${MINIAUDIO_PRIVATE_BUS:-} ]]; then
+if [[ ${1:-} != --discovery && -z ${MINIAUDIO_PRIVATE_BUS:-} ]]; then
     MINIAUDIO_PRIVATE_BUS=1 exec dbus-run-session -- "$0" "$@"
 fi
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,7 +15,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/miniaudio-unplug.XXXXXX")
 export XDG_RUNTIME_DIR=$work PIPEWIRE_RUNTIME_DIR=/run/pipewire XDG_STATE_HOME=$work XDG_CONFIG_HOME=$work
 pids=()
 cleanup() {
-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do
+        case $(ps -o comm= -p "$pid") in
+            pipewire|wireplumber|hirsel) kill "$pid" 2>/dev/null || true ;;
+        esac
+    done
     wait || true
     rm -rf "$work"
 }
@@ -35,6 +39,37 @@ until_true() {
     done
     fail "$what"
 }
+
+if [[ ${1:-} == --discovery ]]; then
+    probe=${2:?pass a prebuilt discovery executable}
+    unset PIPEWIRE_RUNTIME_DIR PIPEWIRE_REMOTE XDG_RUNTIME_DIR
+    for graph in A B; do
+        dir="$work/$graph"
+        mkdir -m 700 "$dir"
+        mkfifo "$dir/ready"
+        sed -e 's/core.name = pipewire-law/core.name = pipewire-0/' \
+            -e "s/law[.]/$graph./g" "$repo/pipewire/virtual.conf" > "$dir/graph.conf"
+        printf 'context.exec = [ { path = "/usr/bin/tee" args = "%s/ready" } ]\n' "$dir" >> "$dir/graph.conf"
+        XDG_RUNTIME_DIR="$dir" env -u PIPEWIRE_CONFIG_DIR pipewire -c "$dir/graph.conf" \
+            </dev/null > "$work/$graph.log" 2>&1 &
+        pids+=("$!")
+        timeout 5 head -c 1 "$dir/ready" || fail "starting graph $graph"
+    done
+    check_discovery() {
+        local label=$1 expected=$2 actual status=0
+        shift 2
+        actual=$(timeout 8 env "$@" "$probe") || status=$?
+        printf '%s exit=%s %s\n' "$label" "$status" "$actual"
+        [[ $status == 0 && $actual == "$expected" ]] || fail "$label discovery"
+    }
+    check_discovery A $'out A.out true\nin A.in true' XDG_RUNTIME_DIR="$work/A"
+    check_discovery B $'out B.out true\nin B.in true' XDG_RUNTIME_DIR="$work/B"
+    check_discovery override $'out B.out true\nin B.in true' XDG_RUNTIME_DIR="$work/A" PIPEWIRE_REMOTE="$work/B/pipewire-0"
+    check_discovery unset null
+    check_discovery nonexistent null XDG_RUNTIME_DIR="$work/missing"
+    check_discovery absent null XDG_RUNTIME_DIR="$work"
+    exit 0
+fi
 
 [[ -w /run/pipewire ]] || fail "/run/pipewire is not a writable directory"
 [[ ! -e /run/pipewire/pipewire-0 ]] || fail "another PipeWire server uses /run/pipewire"
@@ -61,7 +96,7 @@ until_true "the default devices were not selected" defaults_ready
 
 "$compiler" test "$repo" --all --locked --test-timeout 60 \
     --exact hirsel.ai/miniaudio@1/tests/law_virtual_named_unplug \
-    --grant Clock --grant Net --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio > "$work/law.log" 2>&1 &
+    --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio > "$work/law.log" 2>&1 &
 law=$!
 pids+=("$law")
 links=

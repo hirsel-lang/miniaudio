@@ -54,3 +54,5 @@ pub fn stats(
 ) -> i32
 
 pub fn stop(f: Foreign[pipewire.StreamService], s: foreign.Ptr[pipewire.StreamKind]) -> i32 waits
+
+pub fn registry_enumerate(f: Foreign[pipewire.StreamService], mut out: Bytes) -> i32 waits

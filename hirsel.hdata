@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["pipewire", "coreaudio", "sound", "synthmark", "sound_output"],
+    members: ["pipewire", "coreaudio", "sound", "synthmark", "sound_output", "discovery"],
     root_package: Some(Package(
         name: "hirsel.ai/miniaudio",
         version: "1.2.1",
@@ -37,29 +37,7 @@ pkg_v1.Workspace(
                 ),
                 (
                     "hirsel.ai/miniaudio@1/tests/law_virtual_named_unplug",
-                    TestRun(
-                        group: Some("pipewire"),
-                        grant_change: Some(ReplaceNonDir([
-                            Clock,
-                            Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
-                            Net(UnixRoot(label: "pw", path: "/run/pipewire")),
-                            Net(UnixConnect(label: "pw", path: "pipewire-0")),
-                        ])),
-                    ),
-                ),
-                (
-                    "hirsel.ai/miniaudio@1/tests/law_discovery_absent_daemons_in_two_roots_is_null",
-                    TestRun(
-                        group: Some("headless_discovery"),
-                        grant_change: Some(ReplaceNonDir([
-                            Clock,
-                            Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
-                            Net(UnixRoot(label: "runtime-a", path: ".")),
-                            Net(UnixConnect(label: "runtime-a", path: "missing-a")),
-                            Net(UnixRoot(label: "runtime-b", path: ".")),
-                            Net(UnixConnect(label: "runtime-b", path: "missing-b")),
-                        ])),
-                    ),
+                    TestRun(group: Some("pipewire"), grant_change: None),
                 ),
             ],
         )),
@@ -83,6 +61,7 @@ pkg_v1.Workspace(
                                 ("stream_release", "pipewire-0.3.pcm.release"),
                                 ("stats", "pipewire-0.3.pcm.stats"),
                                 ("stop", "pipewire-0.3.pcm.stop"),
+                                ("registry_enumerate", "pipewire-0.3.registry.enumerate"),
                             ],
                         ),
                         SystemTarget(

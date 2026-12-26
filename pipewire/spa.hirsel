@@ -1,14 +1,8 @@
-const SPA_NONE: u32 = 1
-
 const SPA_ID: u32 = 3
 
 const SPA_INT: u32 = 4
 
-const SPA_STRING: u32 = 8
-
 const SPA_ARRAY: u32 = 13
-
-const SPA_STRUCT: u32 = 14
 
 const SPA_OBJECT: u32 = 15
 

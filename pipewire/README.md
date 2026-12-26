@@ -1,21 +1,25 @@
 # PipeWire audio for Linux
 
-`hirsel.ai/pipewire@1` connects to the native registry socket and uses the toolchain's System provider for PCM registration on Linux. The [root package](../README.md) shares the [live adapter](live.hirsel). Opening a Device alone performs no audio I/O.
+`hirsel.ai/pipewire@1` uses the toolchain’s System provider for registry discovery and PCM registration on Linux. The [root package](../README.md) shares the [live adapter](live.hirsel). Opening a Device alone performs no audio I/O.
 
 ## List and select devices
 
-Use Git directory `pipewire` and authority `[Net, Foreign]` for live I/O. Grant the application `Clock`, `--grant "Net=UnixRoot pw $XDG_RUNTIME_DIR;UnixConnect pw pipewire-0"` and `--grant Foreign=hirsel.ai/pipewire@1/pipewire/StreamService`. Discovery alone needs only Net authority in the dependency. Pass the root label and socket basename to `inventory` or `inventory_if_present`; the registry and native service must connect to the same daemon.
+Use Git directory `pipewire`, dependency authority `[Foreign]` and grant
+`Foreign=hirsel.ai/pipewire@1/pipewire/StreamService`. Call
+`inventory_if_present(service)` to receive `Ok(None)` for an unavailable daemon.
+`inventory(service)` returns `Error(Disconnected)` in that case. Both use
+`pipewire-0.3.registry.enumerate` and honor the same runtime directory and
+remote as PCM registration. Remove the Net, root, socket and deadline arguments.
 
 ```hirsel
-let until = At(clock, host.mono_ns(clock) + 3000000000)
-let devices = pipewire.inventory_if_present(n, "pw", "pipewire-0", until)?
+let devices = pipewire.inventory(service)?
 let mut out = pipewire.open_device_on(Playback, SystemDefault, 8192)?
 let primed = pipewire.push_playback(mut out, first_block)?
 let mut live = pipewire.open_live(service, take out, devices)?
 let state = pipewire.service_live(mut live)?
 ```
 
-`inventory` finishes a registry sync and, when available, a second sync after binding the default metadata object. The socket halves drop on return. Both `playback` and `capture` report the total and up to 64 selectable nodes. A zero rate or channel count means the registry did not advertise it. Pass `Id(string.from(node.id))` to select by node name in the chosen direction. Explicit picks use the current object serial when advertised and disable fallback. Without default metadata, `SystemDefault` leaves routing to the session manager.
+`inventory` finishes a registry sync and, when available, a second sync after binding the default metadata object. Each sync has a two-second timeout. The native owner releases the registry and connection on return. Both `playback` and `capture` report the total and up to 64 selectable nodes. A zero rate or channel count means the registry did not advertise it. Pass `Id(string.from(node.id))` to select by node name in the chosen direction. Explicit picks use the current object serial when advertised and disable fallback. Without default metadata, `SystemDefault` leaves routing to the session manager.
 
 Call `service_live` on each owner turn until the stream reaches `Running`.
 `push_live`, `pull_live` and `live_stats_into` also service events. Supply
@@ -47,28 +51,29 @@ The owner law needs no host grants. It compares all 125 three-event histories ag
 hirsel test . --all --exact hirsel.ai/pipewire@1/tests/stream_owner
 ```
 
-In this directory run an isolated stock PipeWire daemon in one terminal. The test configuration loads only virtual audio nodes.
+On an isolated host, run the stock daemon with the virtual graph in this
+directory. Grouped tests clear the environment and use the system socket.
+Use an empty, writable `/run/pipewire` on the isolated host only.
 
 ```sh
-mkdir -m 700 /tmp/hirsel-pipewire-law
-PIPEWIRE_RUNTIME_DIR=/tmp/hirsel-pipewire-law pipewire -c "$PWD/virtual.conf"
+sed 's/core.name = pipewire-law/core.name = pipewire-0/' virtual.conf > /run/pipewire/virtual.conf
+PIPEWIRE_RUNTIME_DIR=/run/pipewire pipewire -c /run/pipewire/virtual.conf
 ```
 
-In a second terminal run the grouped test.
+In a second terminal run the grouped test. It checks registry defaults
+and exercises both virtual PCM directions in memory.
 
 ```sh
-hirsel test . --all --exact hirsel.ai/pipewire@1/tests/virtual_loopback --grant Clock --grant Net
+hirsel test . --all --exact hirsel.ai/pipewire@1/tests/virtual_loopback --grant Foreign=hirsel.ai/pipewire@1/pipewire/StreamService
 ```
 
-This second check reads the real registry and defaults and exercises the virtual process functions in memory. The owner law also covers the 264-byte PipeWire 1.6.2 format, mixed plain and fixed Choice(None) properties, repeated identical values and malformed alternatives for both stream directions.
-
-For native playback, use a private mount namespace or an isolated host. In the test namespace expose the same daemon at `/run/pipewire/pipewire-0` and `/tmp/hirsel-pipewire-law/pipewire-law`. The test runner clears the environment, so setting `PIPEWIRE_REMOTE` alone only affects the routing tools. Never replace a desktop socket.
+For native playback run the following law and route its stream as described below.
 
 ```sh
-hirsel test . --all --exact hirsel.ai/pipewire@1/tests/live_playback --grant Clock --grant Net --grant Foreign=hirsel.ai/pipewire@1/pipewire/StreamService
+hirsel test . --all --exact hirsel.ai/pipewire@1/tests/live_playback --grant Clock --grant Foreign=hirsel.ai/pipewire@1/pipewire/StreamService
 ```
 
-The isolated graph has no session manager. In another terminal set `PIPEWIRE_RUNTIME_DIR=/tmp/hirsel-pipewire-law` and `PIPEWIRE_REMOTE=pipewire-law` for the routing tools. When the test stream appears in `pw-cli ls Node`, configure its output and connect both channels within 12 seconds. Use the stream node ID for `$id` and the output port prefix from `pw-link -o` for `$name`.
+The isolated graph has no session manager. In another terminal set `PIPEWIRE_RUNTIME_DIR=/run/pipewire` and `PIPEWIRE_REMOTE=pipewire-0` for the routing tools. When the test stream appears in `pw-cli ls Node`, configure its output and connect both channels within 12 seconds. Use the stream node ID for `$id` and the output port prefix from `pw-link -o` for `$name`.
 
 ```sh
 pw-cli set-param "$id" PortConfig '{ direction: Output, mode: dsp, monitor: false, format: { mediaType: audio, mediaSubtype: raw, format: F32LE, rate: 48000, channels: 2, position: [ FL, FR ] } }'

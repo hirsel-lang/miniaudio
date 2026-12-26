@@ -51,6 +51,8 @@ pub fn stats(
 
 pub fn stop(f: Foreign[miniaudio.Audio], s: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
 
+pub fn registry_enumerate(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+
 pub fn create_io(
     f: Foreign[miniaudio.Audio],
     object: u32,

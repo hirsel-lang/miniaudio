@@ -16,28 +16,25 @@ members also expose the live services independently, each with its own
 Foreign grant. Their virtual protocols and injected owner tests need no
 native registration.
 
-Use dependency authority `[Clock, Foreign, Net]` and grant `Clock` and
-`Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio`. Linux discovery also needs a
-caller-selected Unix root and socket, for example
-`--grant "Net=UnixRoot pw $XDG_RUNTIME_DIR;UnixConnect pw pipewire-0"`.
-The socket must address the same server as the host PipeWire service.
-Use `miniaudio.discover(audio, clock, net, "pw", "pipewire-0")?` on Linux. For macOS or timed
-null I/O use `miniaudio.Context(audio: audio, clock: clock, registry: None)`.
-If the selected socket is absent, discovery returns a context with no host
-audio and the null path remains usable. Denied access, malformed registry data
-and backend failures still return `Error`.
+Use dependency authority `[Clock, Foreign]` and grant `Clock` and
+`Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio`. Call
+`miniaudio.discover(audio, clock)?` on either host. Remove the old Net,
+root and socket arguments and the Unix socket grants. Linux needs a toolchain
+with `pipewire-0.3.registry.enumerate` and a PipeWire client installation
+including its configuration and modules. Discovery and streaming use the
+same libpipewire runtime directory and remote settings (`PIPEWIRE_RUNTIME_DIR`,
+`XDG_RUNTIME_DIR` and `PIPEWIRE_REMOTE`).
 
-The current System catalog exposes PipeWire PCM registration symbols only. It
-does not expose `pw_context`, `pw_core` or registry enumeration bindings, so a
-Linux process cannot derive `XDG_RUNTIME_DIR` inside the native service yet.
-The grouped unplug law therefore keeps a `/run/pipewire` root for its isolated
-daemon. Applications should bind their own runtime directory and pass its root
-label to `discover`.
+An unavailable daemon gives an empty context with a working null backend.
+Check `backend_availability` for `host_available` and `active_backend`.
+Access errors, malformed snapshots and backend failures propagate as errors.
+For explicit null I/O, skip discovery entirely with
+`miniaudio.Context(audio: audio, clock: clock, registry: None)`.
 
 ```hirsel
-let ctx = miniaudio.discover(audio, clock, net, "pw", "pipewire-0")?
+let ctx = miniaudio.discover(audio, clock)?
 let endpoints = miniaudio.list_playback_devices(ctx, 64)?
-let mut out = miniaudio.open_device(ctx, Playback, 2, 8192, false)?
+let mut out = miniaudio.open_device(ctx, Playback, 2, 8192, endpoints.total_found == 0)?
 let primed = miniaudio.push_playback(mut out, first_block)?
 miniaudio.start_device(mut out)?
 let stats = miniaudio.device_stats(mut out)?
@@ -80,8 +77,16 @@ using the monotonic clock. It retains consumed playback for
 ## Focused checks
 
 ```sh
-hirsel test . --all --exact hirsel.ai/miniaudio@1/tests/law_starved_and_flooded_frames_are_counted --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
+hirsel test . --all --exact hirsel.ai/miniaudio@1/tests/law_discovery_snapshots_and_null --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```
+
+For a standalone Linux check, build the discovery fixture once with
+`hirsel build discovery --frozen -o ./probe` and approve its displayed
+Foreign plan. Run `scripts/test-unplug.sh --discovery ./probe` on an isolated
+host with no system daemon. The fixture starts two virtual graphs, checks
+their output and input names and defaults, redirects the remote, then checks
+null playback and reopen with unset, nonexistent and empty runtime directories.
+It never starts capture. The probe grants Stdout to print its result.
 
 The grouped `law_live_output_reopen` needs a Mac with a real output.
 It submits silence and requires the device clock to advance across two

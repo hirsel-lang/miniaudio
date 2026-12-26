@@ -277,34 +277,81 @@ fn law_headless_enumeration_repeated_and_null_safe(
     Ok(())
 }
 
-/// Discovery is relocatable and headless-safe. Two independent root labels
-/// with absent sockets both produce a usable no-host context, while the null
-/// device still completes its lifecycle. This catches regressions that restore
-/// a process-start UnixRoot assumption or turn an absent daemon into a fatal
-/// startup error.
-/// Catches: hardcoded PipeWire roots, fatal absent-daemon handling, or a null
-/// backend that cannot start after a failed host discovery.
+fn registry_strings(mut raw: Bytes, values: List[String]) {
+    for value in values {
+        list.put_word_le(mut raw, (int.narrow(string.byte_len(value)) : u32))
+        list.append(mut raw, string.as_bytes(value))
+    }
+}
+
+fn registry_fixture(sink: String, source: String) -> Bytes {
+    let mut raw: Bytes = []
+    list.put_word_le(mut raw, 2u32)
+    list.put_word_le(mut raw, 32u32)
+    registry_strings(
+        mut raw,
+        ["Audio/Sink", clone(sink), "Speakers", "Out", "4294967297", "2", "48000", "1/44100"],
+    )
+    list.put_word_le(mut raw, 45u32)
+    registry_strings(
+        mut raw,
+        ["Audio/Source/Virtual", clone(source), "", "Loop", "46", "1", "", "1/44100"],
+    )
+    registry_strings(
+        mut raw,
+        ["{\"name\":\"\(sink)\"}", "", "{\"name\":\"other\"}", "{\"name\":\"\(source)\"}"],
+    )
+    take raw
+}
+
 @test
-fn law_discovery_absent_daemons_in_two_roots_is_null(
+fn law_discovery_snapshots_and_null(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-    n: Net,
 ) -> Result[(), miniaudio.Error] waits {
-    let first = miniaudio.discover(audio, c, n, "runtime-a", "missing-a")?
-    let second = miniaudio.discover(audio, c, n, "runtime-b", "missing-b")?
-    match miniaudio.discover(audio, c, n, "ungranted", "missing") {
-        Error(BackendError) => (),
-        _ => assert(false),
+    if target.os == (Linux : target.Os) {
+        for (sink, source) in [("A.out", "A.in"), ("B.out", "B.in")] {
+            let raw = registry_fixture(sink, source)
+            let n: i32 = int.narrow(list.len(raw))
+            for end in 0i32 .. n {
+                assert(result.is_err(pipewire.registry_result(end, raw)))
+            }
+            assert(result.is_err(pipewire.registry_result(n + 1, raw)))
+            let Ok(Some(nodes)) = pipewire.registry_result(n, raw) else {
+                return Error(BackendError)
+            }
+            assert(nodes.playback.devices[0].serial == 4294967297)
+            let ctx = miniaudio.Context(audio: audio, clock: c, registry: Some(take nodes))
+            let info = miniaudio.backend_availability(ctx)?
+            assert(info.active_backend == PipeWire && info.host_available)
+            let outs = miniaudio.list_playback_devices(ctx, 1)?
+            let ins = miniaudio.list_capture_devices(ctx, 1)?
+            assert(outs.devices[0].id == sink && outs.devices[0].is_default)
+            assert(outs.devices[0].name == "Speakers" && outs.devices[0].sample_rate == 48000)
+            assert(ins.devices[0].id == source && ins.devices[0].is_default)
+            assert(ins.devices[0].name == "Loop" && ins.devices[0].sample_rate == 44100)
+        }
+        for code in [-2i32, -3i32, -4i32, -5i32] {
+            assert(result.is_err(pipewire.registry_result(code, b"")))
+        }
+        let Ok(None) = pipewire.registry_result(-1, b"") else {
+            return Error(BackendError)
+        }
     }
-    for ctx in [first, second] {
+    let ctx = miniaudio.Context(audio: audio, clock: c, registry: None)
+    if target.os == (Linux : target.Os) {
         let availability = miniaudio.backend_availability(ctx)?
-        assert(!availability.host_available)
-        assert(availability.active_backend == Null)
-        let mut dev = miniaudio.open_device(ctx, Playback, 2, 256, true)?
-        miniaudio.start_device(mut dev)?
-        miniaudio.stop_device(mut dev)?
-        miniaudio.close_device(take dev)
+        assert(!availability.host_available && availability.active_backend == Null)
+    } else {
+        let hal = miniaudio.discover(audio, c)?
+        assert(miniaudio.backend_availability(hal)?.host_backend == CoreAudio)
     }
+    let mut dev = miniaudio.open_device(ctx, Playback, 2, 256, true)?
+    miniaudio.start_device(mut dev)?
+    miniaudio.reopen_device(mut dev, ctx)?
+    assert(miniaudio.device_state(mut dev) == Running)
+    miniaudio.stop_device(mut dev)?
+    miniaudio.close_device(take dev)
     Ok(())
 }
 
@@ -474,9 +521,8 @@ fn virtual_pair(devices: miniaudio.DeviceList, target: String, other: String) ->
 fn law_virtual_named_unplug(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-    n: Net,
 ) -> Result[(), miniaudio.Error] waits {
-    let f = miniaudio.discover(audio, c, n, "pw", "pipewire-0")?
+    let f = miniaudio.discover(audio, c)?
     let outs = miniaudio.list_playback_devices(f, 2)?
     let ins = miniaudio.list_capture_devices(f, 2)?
     assert(virtual_pair(outs, "hma-test-sink", "hma-default-sink"))
@@ -522,7 +568,7 @@ fn law_virtual_named_unplug(
     miniaudio.stop_device(mut inp)?
     assert(miniaudio.device_state(mut inp) == Stopped)
     assert(miniaudio.pull_capture(mut inp, mut pcm)? == 0)
-    match miniaudio.reopen_device(mut inp, miniaudio.discover(audio, c, n, "pw", "pipewire-0")?) {
+    match miniaudio.reopen_device(mut inp, miniaudio.discover(audio, c)?) {
         Error(Unknown(-6)) => {},
         _ => assert(false),
     }
@@ -534,7 +580,7 @@ fn law_live_output_reopen(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
 ) -> Result[(), miniaudio.Error] waits {
-    let ctx = miniaudio.Context(audio: audio, clock: c, registry: None)
+    let ctx = miniaudio.discover(audio, c)?
     let endpoints = miniaudio.list_playback_devices(ctx, 64)?
     assert(endpoints.total_found > 0)
     let mut out = miniaudio.open_device(ctx, Playback, 2, 8192, false)?

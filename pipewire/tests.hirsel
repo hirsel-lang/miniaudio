@@ -199,13 +199,8 @@ fn differential(inventory: pipewire.Inventory, capacity: u64) -> Result[(), pipe
 }
 
 @test
-fn virtual_loopback(n: Net, c: Clock) -> Result[(), pipewire.Error] waits {
-    let inventory = pipewire.inventory(
-        n,
-        "virtual",
-        "pipewire-law",
-        At(c, host.mono_ns(c) + 3000000000),
-    )?
+fn virtual_loopback(f: Foreign[pipewire.StreamService]) -> Result[(), pipewire.Error] waits {
+    let inventory = pipewire.inventory(f)?
     assert(inventory.playback.total_found == 1 && inventory.capture.total_found == 1)
     let sink = inventory.playback.devices[0]
     let source = inventory.capture.devices[0]
@@ -230,17 +225,8 @@ fn virtual_loopback(n: Net, c: Clock) -> Result[(), pipewire.Error] waits {
 }
 
 @test
-fn live_playback(
-    f: Foreign[pipewire.StreamService],
-    n: Net,
-    c: Clock,
-) -> Result[(), pipewire.Error] waits {
-    let nodes = pipewire.inventory(
-        n,
-        "virtual",
-        "pipewire-law",
-        At(c, host.mono_ns(c) + 3000000000),
-    )?
+fn live_playback(f: Foreign[pipewire.StreamService], c: Clock) -> Result[(), pipewire.Error] waits {
+    let nodes = pipewire.inventory(f)?
     assert(nodes.playback.total_found == 1 && nodes.playback.devices[0].id == "law.out")
     let mut d = pipewire.open_device_on(Playback, Id("law.out"), 8192)?
     let silence = list.filled(8192, 0u8)

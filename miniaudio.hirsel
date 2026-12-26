@@ -244,30 +244,11 @@ fn hal_error(take e: coreaudio.Error) -> Error {
     }
 }
 
-/// Discover host audio from a caller-selected PipeWire root and socket.
-///
-/// `None` in the Linux registry means that no host audio daemon was present.
-/// The function still returns a usable context for the null backend. A denied
-/// capability, malformed registry response or native backend failure is
-/// returned as `Error`.
-pub fn discover(
-    audio: Foreign[Audio],
-    clock: Clock,
-    net: Net,
-    pipewire_root: String,
-    pipewire_socket: String,
-) -> Result[Context, Error] waits {
+/// Linux snapshots PipeWire endpoints. An absent daemon leaves the null backend usable.
+/// macOS queries CoreAudio on each enumeration.
+pub fn discover(audio: Foreign[Audio], clock: Clock) -> Result[Context, Error] waits {
     let registry: Option[pipewire.Inventory] = if target.os == (Linux : target.Os) {
-        match pipewire.inventory_if_present(
-            net,
-            pipewire_root,
-            pipewire_socket,
-            At(clock, host.mono_ns(clock) + 3000000000),
-        ) {
-            Ok(Some(take nodes)) => Some(take nodes),
-            Ok(None) => None,
-            Error(e) => return Error(pw_error(e)),
-        }
+        pipewire.inventory_if_present(audio) ?=> pw_error
     } else {
         None
     }
@@ -689,26 +670,24 @@ pub fn enumerate_devices(
         } else {
             Playback
         }
-        if let Ok(nodes) = coreaudio.enumerate_live(ctx.audio, mode, max_devices) {
-            result.total_found = nodes.total_found
-            for d in nodes.devices {
-                add(
-                    mut result,
-                    direction,
-                    max_devices,
-                    d.id,
-                    d.name,
-                    d.is_default,
-                    d.channels,
-                    d.sample_rate,
-                )
-            }
+        let nodes = coreaudio.enumerate_live(ctx.audio, mode, max_devices) ?=> hal_error
+        result.total_found = nodes.total_found
+        for d in nodes.devices {
+            add(
+                mut result,
+                direction,
+                max_devices,
+                d.id,
+                d.name,
+                d.is_default,
+                d.channels,
+                d.sample_rate,
+            )
         }
         result.backend_available = result.total_found != 0
         if !result.backend_available {
-            if let Ok(nodes) = coreaudio.enumerate_live(ctx.audio, other, 0) {
-                result.backend_available = nodes.total_found != 0
-            }
+            let alternate = coreaudio.enumerate_live(ctx.audio, other, 0) ?=> hal_error
+            result.backend_available = alternate.total_found != 0
         }
     }
     if result.backend_available {
