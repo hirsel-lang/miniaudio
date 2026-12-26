@@ -39,7 +39,7 @@ pub type Connection: send {
     param: Bytes,
 }
 
-type Ring: send {
+pkg type Ring: send {
     data: Bytes,
     head: u64,
     used: u64,
@@ -272,11 +272,11 @@ pub fn device_stats_into(d: Device, mut out: Bytes) -> Result[DeviceStats, Error
     Ok(d.stats)
 }
 
-fn writable(r: Ring, count: u64) -> u64 noalloc {
+pkg fn writable(r: Ring, count: u64) -> u64 noalloc {
     order.min(list.len(r.data) - r.used, count)
 }
 
-fn write(mut r: Ring, src: Bytes, silence: bool) noalloc {
+pkg fn write(mut r: Ring, src: Bytes, silence: bool) noalloc {
     let at = (r.head + r.used) % list.len(r.data)
     let n = list.len(src)
     let first = order.min(n, list.len(r.data) - at)
@@ -290,7 +290,7 @@ fn write(mut r: Ring, src: Bytes, silence: bool) noalloc {
     r.used += n
 }
 
-fn read(mut r: Ring, mut dst: Bytes, count: u64) -> u64 noalloc {
+pkg fn read(mut r: Ring, mut dst: Bytes, count: u64) -> u64 noalloc {
     let n = order.min(r.used, count)
     let first = order.min(n, list.len(r.data) - r.head)
     list.copy_from_slice(mut dst, 0, list.slice(r.data, r.head, r.head + first))

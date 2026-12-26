@@ -1,4 +1,4 @@
-//! Native 48 kHz audio playback and capture device API backed by miniaudio.
+//! 48 kHz F32LE playback and capture on Direct OS services.
 
 /// Capability for native 48 kHz playback and capture.
 pub opaque type Audio {}
@@ -13,12 +13,12 @@ pub const MAX_DEVICES: u64 = 64
 /// Maximum UTF-8 byte length of an enumerated device identifier or name.
 pub const MAX_DEVICE_NAME_BYTES: u64 = 128
 
-pub type DeviceMode = Playback | Capture | Duplex
+pub type DeviceMode: key + send = Playback | Capture | Duplex
 
 /// Id takes the exact DeviceInfo.id for a playback or capture endpoint.
-pub type DeviceTarget = SystemDefault | Id(String)
+pub type DeviceTarget: send = SystemDefault | Id(String)
 
-pub type DeviceState: key = Stopped | Running | Lost
+pub type DeviceState: key + send = Stopped | Running | Lost
 
 /// Native audio backend identifier.
 pub type Backend: key = Null | PipeWire | CoreAudio
@@ -26,9 +26,15 @@ pub type Backend: key = Null | PipeWire | CoreAudio
 /// Direction of an enumerated native audio endpoint.
 pub type DeviceDirection: key = Output | Input
 
-pub type Error = BadArg | AllocFail | BackendError | InvalidState | OutOfRange | Unknown(i32)
+pub type Error: key + send =
+    BadArg
+    | AllocFail
+    | BackendError
+    | InvalidState
+    | OutOfRange
+    | Unknown(i32)
 
-pub type DeviceStats {
+pub type DeviceStats: plain + send {
     playback_overruns: u64,
     playback_underruns: u64,
     capture_overruns: u64,
@@ -65,323 +71,657 @@ pub type DeviceList {
     truncated: bool
 }
 
-pub opaque resource type Device: send {
-    f: Foreign[Audio],
-    p: foreign.Ptr[DeviceHandle],
-    channels: u64
-} drop(d) {
-    native.device_destroy(d.f, d.p)
+type Session: send {
+    pw: Option[pipewire.LiveSession],
+    hal: Option[coreaudio.LiveSession],
 }
 
-pub fn error_from_code(code: i32) -> Error {
-    match code {
-        -1 => BadArg,
-        -2 => AllocFail,
-        -3 => BackendError,
-        -4 => InvalidState,
-        -5 => OutOfRange,
-        other => Unknown(other),
-    }
+pub type Context: send {
+    audio: Foreign[Audio],
+    clock: Clock,
+    registry: Option[pipewire.Inventory],
 }
 
-fn mode_code(mode: DeviceMode) -> u32 {
-    match mode {
-        Playback => 0,
-        Capture => 1,
-        Duplex => 2,
-    }
-}
-
-fn status(rc: i32) -> Result[(), Error] {
-    if rc < 0 {
-        Error(error_from_code(rc))
-    } else {
-        Ok(())
-    }
-}
-
-fn count(rc: i32) -> Result[u64, Error] {
-    if rc < 0 {
-        Error(error_from_code(rc))
-    } else {
-        let nonneg: u32 = int.narrow(rc)
-        Ok(int.widen(nonneg))
-    }
-}
-
-fn read_err_code(b: Bytes) -> Error {
-    let code: i32 = list.word_le(b, 0)
-    if code < 0 {
-        error_from_code(code)
-    } else {
-        AllocFail
-    }
-}
-
-/// Allocates the rings for a mono or stereo 48 kHz device. Start opens the
-/// host's default endpoints.
-/// Pass `use_null_backend = true` for deterministic headless testing without
-/// host audio hardware.
-pub fn open_device(
-    f: Foreign[Audio],
-    mode: DeviceMode,
-    channels: u64,
-    ring_frames: u64,
-    use_null_backend: bool,
-) -> Result[Device, Error] waits {
-    open_device_on(f, mode, SystemDefault, channels, ring_frames, use_null_backend)
-}
-
-/// Allocates rings and copies the ID. Only start_device contacts the host.
-/// A missing endpoint at start returns Unknown(-6). Null and Duplex require SystemDefault.
-pub fn open_device_on(
-    f: Foreign[Audio],
+pub opaque type Device: send {
+    context: Context,
     mode: DeviceMode,
     target: DeviceTarget,
+    capacity: u64,
+    channels: u64,
+    null: bool,
+    state: DeviceState,
+    output: Session,
+    input: Session,
+    primed: pipewire.Ring,
+    tap: pipewire.Ring,
+    capture: u64,
+    start_ns: u64,
+    baseline: u64,
+    counters: DeviceStats,
+    invalid_stats: bool,
+    scratch: Bytes,
+}
+
+fn empty() -> Session {
+    Session(pw: None, hal: None)
+}
+
+fn zero() -> DeviceStats {
+    DeviceStats(
+        playback_overruns: 0,
+        playback_underruns: 0,
+        capture_overruns: 0,
+        capture_underruns: 0,
+        callback_frames_total: 0,
+    )
+}
+
+fn ring(n: u64) -> pipewire.Ring {
+    pipewire.Ring(data: list.filled(n, 0u8), head: 0, used: 0)
+}
+
+pub fn open_device(
+    ctx: Context,
+    mode: DeviceMode,
     channels: u64,
     ring_frames: u64,
     use_null_backend: bool,
 ) -> Result[Device, Error] waits {
-    if (channels != 1 && channels != 2) || ring_frames < 64 || ring_frames > 0x7fffffff {
+    open_device_on(ctx, mode, SystemDefault, channels, ring_frames, use_null_backend)
+}
+
+pub fn open_device_on(
+    ctx: Context,
+    mode: DeviceMode,
+    endpoint: DeviceTarget,
+    channels: u64,
+    ring_frames: u64,
+    use_null_backend: bool,
+) -> Result[Device, Error] waits {
+    if channels < 1 || channels > 2 || ring_frames < 64 || ring_frames > 480000 {
         return Error(BadArg)
     }
-    let mut err = b"\x00\x00\x00\x00"
-    let null_flag: u32 = if use_null_backend {
-        1
-    } else {
-        0
+    if !use_null_backend {
+        if (mode == Capture && channels != 1) || (mode != Capture && channels != 2) {
+            return Error(BadArg)
+        }
+        if target.os == (Macos : target.Os) && ring_frames > 65536 {
+            return Error(BadArg)
+        }
     }
-    let handle = match target {
-        SystemDefault => native.device_create(
-            f,
-            mode_code(mode),
-            int.narrow(channels),
-            int.narrow(ring_frames),
-            null_flag,
-            mut err,
-        ),
+    let chosen: DeviceTarget = match endpoint {
+        SystemDefault => SystemDefault,
         Id(id) => {
-            if use_null_backend || mode_code(mode) == 2 {
+            if use_null_backend || mode == Duplex || !valid_name(id) {
                 return Error(BadArg)
             }
-            native.device_create_on(
-                f,
-                mode_code(mode),
-                int.narrow(channels),
-                int.narrow(ring_frames),
-                string.as_bytes(id),
-                mut err,
-            )
+            Id(string.from(id))
         },
     }
-    match take handle {
-        None => Error(read_err_code(err)),
-        Some(p) => match Device(f: f, p: p, channels: channels) {
-            Ok(take dev) => Ok(take dev),
-            Error((_, (grant, handle, _))) => {
-                native.device_destroy(grant, handle)
-                Error(AllocFail)
+    let size = if mode == Capture {
+        0u64
+    } else {
+        ring_frames * channels * 4
+    }
+    Ok(Device(
+        context: clone(ctx),
+        mode: mode,
+        target: take chosen,
+        channels: channels,
+        capacity: ring_frames,
+        null: use_null_backend,
+        state: Stopped,
+        output: empty(),
+        input: empty(),
+        primed: ring(size),
+        tap: ring(
+            if use_null_backend {
+                size * 2
+            } else {
+                0
             },
-        },
+        ),
+        capture: 0,
+        start_ns: 0,
+        baseline: 0,
+        counters: zero(),
+        invalid_stats: false,
+        scratch: list.filled(40, 0u8),
+    ))
+}
+
+fn advance(mut dev: Device) {
+    if !dev.null || dev.state != Running {
+        return
+    }
+    let ns = host.mono_ns(dev.context.clock) - dev.start_ns
+    let frames = (ns / 1000000000 * SAMPLE_RATE + ns % 1000000000 * SAMPLE_RATE / 1000000000)
+        / 256
+        * 256
+    let elapsed = frames - dev.counters.callback_frames_total
+    if elapsed == 0 {
+        return
+    }
+    dev.counters.callback_frames_total = frames
+    if dev.mode != Capture {
+        let stride = dev.channels * 4
+        let n = order.min(elapsed, dev.primed.used / stride) * stride
+        let first = order.min(n, list.len(dev.primed.data) - dev.primed.head)
+        let keep = pipewire.writable(dev.tap, n)
+        let a = order.min(keep, first)
+        pipewire.write(
+            mut dev.tap,
+            list.slice(dev.primed.data, dev.primed.head, dev.primed.head + a),
+            false,
+        )
+        pipewire.write(mut dev.tap, list.slice(dev.primed.data, 0, keep - a), false)
+        dev.primed.head = (dev.primed.head + n) % list.len(dev.primed.data)
+        dev.primed.used -= n
+        dev.counters.playback_underruns += elapsed - n / stride
+    }
+    if dev.mode != Playback {
+        let n = order.min(dev.capacity - dev.capture, elapsed)
+        dev.capture += n
+        dev.counters.capture_overruns += elapsed - n
     }
 }
 
-pub fn close_device(take dev: Device) waits {
-    let Device(f: f, p: p, channels: _) = take dev
-    native.device_destroy(f, p)
+fn pw_error(take e: pipewire.Error) -> Error {
+    match e {
+        MissingDevice => Unknown(-6),
+        BadArg => BadArg,
+        InvalidState => InvalidState,
+        _ => BackendError,
+    }
+}
+
+fn hal_error(take e: coreaudio.Error) -> Error {
+    match e {
+        Missing => Unknown(-6),
+        BadArg => BadArg,
+        InvalidState => InvalidState,
+        _ => BackendError,
+    }
+}
+
+pub fn discover(audio: Foreign[Audio], clock: Clock, net: Net) -> Result[Context, Error] waits {
+    let registry: Option[pipewire.Inventory] = if target.os == (Linux : target.Os) {
+        Some(
+            pipewire.inventory(net, "pw", "pipewire-0", At(clock, host.mono_ns(clock) + 3000000000))
+                ?=> pw_error,
+        )
+    } else {
+        None
+    }
+    Ok(Context(audio: audio, clock: clock, registry: take registry))
+}
+
+fn start_session(dev: Device, playback: bool) -> Result[Session, Error] waits {
+    let pcm = list.slice(dev.primed.data, 0, dev.primed.used)
+    if target.os == (Linux : target.Os) {
+        let Some(nodes) = dev.context.registry else {
+            return Error(BackendError)
+        }
+        let pick: pipewire.DeviceTarget = match dev.target {
+            SystemDefault => SystemDefault,
+            Id(id) => Id(string.from(id)),
+        }
+        let mut d = pipewire.open_device_on(
+            if playback {
+                Playback
+            } else {
+                Capture
+            },
+            take pick,
+            dev.capacity,
+        )
+            ?=> pw_error
+        if playback && pipewire.push_playback(mut d, pcm) ?=> pw_error != dev.primed.used / 8 {
+            return Error(BackendError)
+        }
+        let mut s = pipewire.open_live(dev.context.audio, take d, nodes) ?=> pw_error
+        let clock = dev.context.clock
+        let deadline = host.mono_ns(clock) + 3000000000
+        while (pipewire.service_live(mut s) ?=> pw_error) != Running {
+            if host.mono_ns(clock) >= deadline {
+                return Error(BackendError)
+            }
+            std.clock.sleep_ns(clock, 1000000)
+        }
+        Ok(Session(pw: Some(take s), hal: None))
+    } else {
+        let pick: coreaudio.DeviceTarget = match dev.target {
+            SystemDefault => SystemDefault,
+            Id(id) => Id(string.from(id)),
+        }
+        let mut d = coreaudio.open_device_on(
+            if playback {
+                Playback
+            } else {
+                Capture
+            },
+            take pick,
+            if playback {
+                2
+            } else {
+                1
+            },
+            dev.capacity,
+        )
+            ?=> hal_error
+        if playback && (coreaudio.push_playback(mut d, pcm) ?=> hal_error) != dev.primed.used / 8 {
+            return Error(BackendError)
+        }
+        let s = coreaudio.open_live(dev.context.audio, take d) ?=> hal_error
+        Ok(Session(pw: None, hal: Some(take s)))
+    }
 }
 
 pub fn start_device(mut dev: Device) -> Result[(), Error] waits {
-    status(native.device_start(dev.f, dev.p))
+    if dev.state != Stopped {
+        return Error(InvalidState)
+    }
+    if !dev.null {
+        let output = if dev.mode != Capture {
+            start_session(dev, true)?
+        } else {
+            empty()
+        }
+        let input = if dev.mode != Playback {
+            start_session(dev, false)?
+        } else {
+            empty()
+        }
+        dev.output = take output
+        dev.input = take input
+        dev.primed.used = 0
+    }
+    dev.start_ns = host.mono_ns(dev.context.clock)
+    dev.capture = 0
+    dev.tap.used = 0
+    dev.tap.head = 0
+    dev.counters = zero()
+    dev.invalid_stats = false
+    dev.counters.playback_overruns = dev.baseline
+    dev.state = Running
+    Ok(())
 }
 
-/// Named endpoint loss is latched until stop_device. Start again to resolve the same ID.
-pub fn device_state(dev: Device) -> DeviceState {
-    match native.device_state(dev.f, dev.p) {
-        0 => Stopped,
-        1 => Running,
-        _ => Lost,
+pub fn push_playback(mut dev: Device, pcm: Bytes) -> Result[u64, Error] {
+    if dev.mode == Capture || dev.state == Lost {
+        return Error(InvalidState)
     }
+    let stride = dev.channels * 4
+    if list.len(pcm) % stride != 0 {
+        return Error(BadArg)
+    }
+    if dev.null || dev.state == Stopped {
+        advance(mut dev)
+        let n = pipewire.writable(dev.primed, list.len(pcm))
+        pipewire.write(mut dev.primed, list.slice(pcm, 0, n), false)
+        let missed = (list.len(pcm) - n) / stride
+        dev.counters.playback_overruns += missed
+        if dev.state == Stopped {
+            dev.baseline += missed
+        }
+        return Ok(n / stride)
+    }
+    let sent = if target.os == (Linux : target.Os) {
+        if let Some(mut s) = dev.output.pw {
+            pipewire.push_live(mut s, pcm) ?=> pw_error
+        } else {
+            return Error(InvalidState)
+        }
+    } else {
+        if let Some(mut s) = dev.output.hal {
+            coreaudio.push_live(mut s, pcm) ?=> hal_error
+        } else {
+            return Error(InvalidState)
+        }
+    }
+    Ok(sent)
+}
+
+pub fn pull_capture(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] {
+    if dev.mode == Playback || dev.state == Lost {
+        return Error(InvalidState)
+    }
+    let stride = if dev.null {
+        dev.channels * 4
+    } else {
+        4u64
+    }
+    if list.len(pcm) % stride != 0 {
+        return Error(BadArg)
+    }
+    if dev.null {
+        advance(mut dev)
+        let requested = list.len(pcm) / stride
+        let n = order.min(dev.capture, requested)
+        list.fill_slice(mut pcm, 0, n * stride, 0)
+        dev.capture -= n
+        dev.counters.capture_underruns += requested - n
+        return Ok(n)
+    }
+    if dev.state == Stopped {
+        return Ok(0)
+    }
+    if target.os == (Linux : target.Os) {
+        if let Some(mut s) = dev.input.pw {
+            Ok(pipewire.pull_live(mut s, mut pcm) ?=> pw_error)
+        } else {
+            return Error(InvalidState)
+        }
+    } else {
+        if let Some(mut s) = dev.input.hal {
+            Ok(coreaudio.pull_live(mut s, mut pcm) ?=> hal_error)
+        } else {
+            return Error(InvalidState)
+        }
+    }
+}
+
+pub fn pull_null_consumed(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] {
+    if !dev.null || dev.mode == Capture {
+        return Error(InvalidState)
+    }
+    let stride = dev.channels * 4
+    let n = list.len(pcm)
+    if n % stride != 0 {
+        return Error(BadArg)
+    }
+    advance(mut dev)
+    Ok(pipewire.read(mut dev.tap, mut pcm, n) / stride)
+}
+
+fn snapshot(mut s: Session, mut out: Bytes) -> Result[bool, Error] {
+    if target.os == (Linux : target.Os) {
+        if let Some(mut p) = s.pw {
+            let _ = pipewire.live_stats_into(mut p, mut out) ?=> pw_error
+            return Ok(pipewire.live_state(p) == Lost)
+        }
+    } else {
+        if let Some(mut p) = s.hal {
+            let _ = coreaudio.live_stats_into(mut p, mut out) ?=> hal_error
+            return Ok(coreaudio.live_state(p) == Lost)
+        }
+    }
+    Error(InvalidState)
+}
+
+fn update(mut dev: Device) -> Result[(), Error] {
+    if dev.state != Running {
+        return Ok(())
+    }
+    if dev.null {
+        advance(mut dev)
+        return Ok(())
+    }
+    let mut lost = false
+    if dev.mode != Capture {
+        lost = snapshot(mut dev.output, mut dev.scratch)?
+        dev
+            .counters
+            .playback_overruns = int.saturating_add(dev.baseline, list.word_le(dev.scratch, 0))
+        dev.counters.playback_underruns = list.word_le(dev.scratch, 8)
+        dev.counters.callback_frames_total = list.word_le(dev.scratch, 32)
+    }
+    if dev.mode != Playback {
+        lost = snapshot(mut dev.input, mut dev.scratch)? || lost
+        dev.counters.capture_overruns = list.word_le(dev.scratch, 16)
+        dev.counters.capture_underruns = list.word_le(dev.scratch, 24)
+        if dev.mode == Capture {
+            dev.counters.callback_frames_total = list.word_le(dev.scratch, 32)
+        }
+    }
+    if lost {
+        dev.state = Lost
+    }
+    Ok(())
+}
+
+pub fn device_stats(mut dev: Device) -> Result[DeviceStats, Error] {
+    if dev.invalid_stats {
+        return Error(BackendError)
+    }
+    if let Error(e) = update(mut dev) {
+        dev.invalid_stats = true
+        dev.state = Lost
+        dev.counters = zero()
+        return Error(e)
+    }
+    Ok(dev.counters)
+}
+
+pub fn device_state(mut dev: Device) -> DeviceState {
+    let _ = device_stats(mut dev)
+    dev.state
+}
+
+pub fn refresh_device(mut dev: Device) -> DeviceState waits {
+    if device_state(mut dev) != Running || dev.null {
+        return dev.state
+    }
+    if target.os == (Macos : target.Os) {
+        if let Some(mut out) = dev.output.hal {
+            if coreaudio.service_live(mut out) == Lost {
+                dev.state = Lost
+            }
+        }
+        if let Some(mut input) = dev.input.hal {
+            if coreaudio.service_live(mut input) == Lost {
+                dev.state = Lost
+            }
+        }
+    }
+    dev.state
+}
+
+pub fn device_stats_into(mut dev: Device, mut buf: Bytes) -> Result[DeviceStats, Error] {
+    if list.len(buf) < 40 {
+        return Error(BadArg)
+    }
+    list.fill_slice(mut buf, 0, 40, 0)
+    let s = device_stats(mut dev)?
+    list.set_word_le(mut buf, 0, s.playback_overruns)
+    list.set_word_le(mut buf, 8, s.playback_underruns)
+    list.set_word_le(mut buf, 16, s.capture_overruns)
+    list.set_word_le(mut buf, 24, s.capture_underruns)
+    list.set_word_le(mut buf, 32, s.callback_frames_total)
+    Ok(s)
+}
+
+fn stop(mut s: Session) -> Result[(), Error] waits {
+    if target.os == (Linux : target.Os) {
+        if let Some(mut p) = s.pw {
+            pipewire.stop_live(mut p) ?=> pw_error
+        }
+    } else {
+        if let Some(mut p) = s.hal {
+            coreaudio.stop_live(mut p) ?=> hal_error
+        }
+    }
+    Ok(())
 }
 
 pub fn stop_device(mut dev: Device) -> Result[(), Error] waits {
-    status(native.device_stop(dev.f, dev.p))
-}
-
-/// Pushes interleaved f32 PCM frames into the playback ring buffer.
-/// Returns the number of frames accepted; any excess frames are dropped and
-/// counted in `DeviceStats.playback_overruns`.
-pub fn push_playback(mut dev: Device, pcm: Bytes) -> Result[u64, Error] {
-    count(native.device_push_playback(dev.f, dev.p, pcm))
-}
-
-/// Pulls interleaved f32 PCM frames from the capture ring buffer.
-pub fn pull_capture(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] {
-    count(native.device_pull_capture(dev.f, dev.p, mut pcm))
-}
-
-/// Pulls frames consumed by the null-backend callback thread (null backend only).
-pub fn pull_null_consumed(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] {
-    count(native.device_pull_null_consumed(dev.f, dev.p, mut pcm))
-}
-
-pub fn device_stats(dev: Device) -> Result[DeviceStats, Error] {
-    let mut buf: Bytes = list.with_capacity(40)
-    list.fill(mut buf, 40, 0)
-    device_stats_into(dev, mut buf)
-}
-
-/// Read one coherent playback snapshot using at least 40 caller-owned bytes.
-pub fn device_stats_into(dev: Device, mut buf: Bytes) -> Result[DeviceStats, Error] {
-    status(native.device_stats(dev.f, dev.p, mut buf))?
-    Ok(DeviceStats(
-        playback_overruns: list.word_le(buf, 0),
-        playback_underruns: list.word_le(buf, 8),
-        capture_overruns: list.word_le(buf, 16),
-        capture_underruns: list.word_le(buf, 24),
-        callback_frames_total: list.word_le(buf, 32),
-    ))
-}
-
-fn backend_from_code(code: u32) -> Backend noalloc {
-    match code {
-        1 => PipeWire,
-        2 => CoreAudio,
-        _ => Null,
+    if dev.state == Stopped {
+        return Ok(())
     }
+    let _ = device_stats(mut dev)
+    dev.state = Lost
+    stop(mut dev.output)?
+    stop(mut dev.input)?
+    dev.output = empty()
+    dev.input = empty()
+    dev.primed.used = 0
+    dev.primed.head = 0
+    dev.baseline = 0
+    dev.state = Stopped
+    Ok(())
 }
 
-fn direction_code(direction: DeviceDirection) -> u32 noalloc {
-    match direction {
-        Output => 0,
-        Input => 1,
-    }
+pub fn reopen_device(mut dev: Device, ctx: Context) -> Result[(), Error] waits {
+    stop_device(mut dev)?
+    dev.context = clone(ctx)
+    start_device(mut dev)
 }
 
-fn read_u64_from_u32_le(buf: Bytes, offset: u64) -> u64 noalloc {
-    let v: u32 = list.word_le(buf, offset)
-    int.widen(v)
+pub fn close_device(take dev: Device) waits {
+    let _ = take dev
 }
 
-fn read_u64_from_u16_le(buf: Bytes, offset: u64) -> u64 noalloc {
-    let v: u16 = list.word_le(buf, offset)
-    let w: u32 = int.widen(v)
-    int.widen(w)
+fn valid_name(s: String) -> bool {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    n != 0 && n <= MAX_DEVICE_NAME_BYTES && option.is_none(list.find_byte(raw, 0, n, 0))
 }
 
-fn decode_utf8_field(buf: Bytes, offset: u64, byte_len: u64) -> String {
-    let capped = if byte_len > MAX_DEVICE_NAME_BYTES {
-        MAX_DEVICE_NAME_BYTES
+fn backend() -> Backend {
+    if target.os == (Linux : target.Os) {
+        PipeWire
     } else {
-        byte_len
-    }
-    let mut raw: Bytes = list.with_capacity(capped)
-    for i in 0u64 .. capped {
-        list.push(mut raw, buf[offset + i])
-    }
-    match string.from_utf8(take raw) {
-        Ok(take s) => take s,
-        Error(_) => "",
+        CoreAudio
     }
 }
 
-/// Reports the compiled host audio backend, whether it is currently reachable
-/// with at least one audio endpoint, whether the deterministic null backend is
-/// available (always true), the active backend, and host playback/capture counts.
-/// Safe to call in headless or no-audio-device environments.
-pub fn backend_availability(f: Foreign[Audio]) -> Result[BackendAvailability, Error] waits {
-    let mut buf: Bytes = list.with_capacity(24)
-    list.fill(mut buf, 24, 0)
-    status(native.backend_availability(f, mut buf))?
-    let host_code: u32 = list.word_le(buf, 0)
-    let host_avail_u32: u32 = list.word_le(buf, 4)
-    let null_avail_u32: u32 = list.word_le(buf, 8)
-    let active_code: u32 = list.word_le(buf, 12)
-    Ok(BackendAvailability(
-        host_backend: backend_from_code(host_code),
-        host_available: host_avail_u32 != 0,
-        null_available: null_avail_u32 != 0,
-        active_backend: backend_from_code(active_code),
-        playback_devices: read_u64_from_u32_le(buf, 16),
-        capture_devices: read_u64_from_u32_le(buf, 20),
-    ))
+fn add(
+    mut result: DeviceList,
+    direction: DeviceDirection,
+    limit: u64,
+    id: String,
+    name: String,
+    default: bool,
+    channels: u64,
+    rate: u64,
+) {
+    if list.len(result.devices) >= limit || !valid_name(id) {
+        return
+    }
+    let mut preferred = default
+    for d in result.devices {
+        if d.is_default {
+            preferred = false
+        }
+    }
+    list.push(
+        mut result.devices,
+        DeviceInfo(
+            id: string.from(id),
+            name: if valid_name(name) {
+                string.from(name)
+            } else {
+                string.from(id)
+            },
+            direction: direction,
+            is_default: preferred,
+            channels: channels,
+            sample_rate: rate,
+        ),
+    )
 }
 
-/// Enumerates up to `max_devices` native endpoints for `direction` (`Output` or
-/// `Input`), with `max_devices <= MAX_DEVICES`.
-/// Returns an empty list with `backend_available == false` and `backend == Null`
-/// in headless environments where no host audio backend or endpoint is available.
 pub fn enumerate_devices(
-    f: Foreign[Audio],
+    ctx: Context,
     direction: DeviceDirection,
     max_devices: u64,
 ) -> Result[DeviceList, Error] waits {
     if max_devices > MAX_DEVICES {
         return Error(BadArg)
     }
-    let header_bytes: u64 = 16
-    let record_bytes: u64 = 16 + MAX_DEVICE_NAME_BYTES * 2
-    let total_bytes: u64 = header_bytes + max_devices * record_bytes
-    let mut buf: Bytes = list.with_capacity(total_bytes)
-    list.fill(mut buf, total_bytes, 0)
-    status(native.enumerate_devices(
-        f,
-        direction_code(direction),
-        int.narrow(max_devices),
-        mut buf,
-    ))?
-    let backend_code: u32 = list.word_le(buf, 0)
-    let avail_u32: u32 = list.word_le(buf, 4)
-    let count_u64 = read_u64_from_u32_le(buf, 8)
-    let total_found = read_u64_from_u32_le(buf, 12)
-    let capped_count = if count_u64 > max_devices {
-        max_devices
+    let mut result = DeviceList(
+        backend: Null,
+        backend_available: false,
+        devices: [],
+        total_found: 0,
+        truncated: false,
+    )
+    if target.os == (Linux : target.Os) {
+        if let Some(nodes) = ctx.registry {
+            result
+                .backend_available = nodes.playback.total_found != 0
+                || nodes.capture.total_found != 0
+            let selected = if direction == Output {
+                view nodes.playback
+            } else {
+                view nodes.capture
+            }
+            result.total_found = selected.total_found
+            for d in selected.devices {
+                add(
+                    mut result,
+                    direction,
+                    max_devices,
+                    d.id,
+                    d.name,
+                    d.is_default,
+                    d.channels,
+                    d.sample_rate,
+                )
+            }
+        }
     } else {
-        count_u64
+        let mode: coreaudio.DeviceMode = if direction == Output {
+            Playback
+        } else {
+            Capture
+        }
+        let other: coreaudio.DeviceMode = if direction == Output {
+            Capture
+        } else {
+            Playback
+        }
+        if let Ok(nodes) = coreaudio.enumerate_live(ctx.audio, mode, max_devices) {
+            result.total_found = nodes.total_found
+            for d in nodes.devices {
+                add(
+                    mut result,
+                    direction,
+                    max_devices,
+                    d.id,
+                    d.name,
+                    d.is_default,
+                    d.channels,
+                    d.sample_rate,
+                )
+            }
+        }
+        result.backend_available = result.total_found != 0
+        if !result.backend_available {
+            if let Ok(nodes) = coreaudio.enumerate_live(ctx.audio, other, 0) {
+                result.backend_available = nodes.total_found != 0
+            }
+        }
     }
-    let mut devices: List[DeviceInfo] = list.with_capacity(capped_count)
-    for i in 0u64 .. capped_count {
-        let base = header_bytes + i * record_bytes
-        let flags: u32 = list.word_le(buf, base)
-        let channels = read_u64_from_u32_le(buf, base + 4)
-        let sample_rate = read_u64_from_u32_le(buf, base + 8)
-        let id_len = read_u64_from_u16_le(buf, base + 12)
-        let name_len = read_u64_from_u16_le(buf, base + 14)
-        let id = decode_utf8_field(buf, base + 16, id_len)
-        let name = decode_utf8_field(buf, base + 16 + MAX_DEVICE_NAME_BYTES, name_len)
-        list.push(
-            mut devices,
-            DeviceInfo(
-                id: take id,
-                name: take name,
-                direction: direction,
-                is_default: (flags & 1u32) != 0,
-                channels: channels,
-                sample_rate: sample_rate,
-            ),
-        )
+    if result.backend_available {
+        result.backend = backend()
     }
-    Ok(DeviceList(
-        backend: backend_from_code(backend_code),
-        backend_available: avail_u32 != 0,
-        devices: take devices,
-        total_found: total_found,
-        truncated: total_found > capped_count,
+    result.truncated = result.total_found > list.len(result.devices)
+    Ok(take result)
+}
+
+pub fn list_playback_devices(ctx: Context, limit: u64) -> Result[DeviceList, Error] waits {
+    enumerate_devices(ctx, Output, limit)
+}
+
+pub fn list_capture_devices(ctx: Context, limit: u64) -> Result[DeviceList, Error] waits {
+    enumerate_devices(ctx, Input, limit)
+}
+
+pub fn backend_availability(ctx: Context) -> Result[BackendAvailability, Error] waits {
+    let outputs = list_playback_devices(ctx, 0)?
+    let inputs = list_capture_devices(ctx, 0)?
+    let available = outputs.total_found > 0 || inputs.total_found > 0
+    Ok(BackendAvailability(
+        host_backend: backend(),
+        host_available: available,
+        null_available: true,
+        active_backend: if available {
+            backend()
+        } else {
+            Null
+        },
+        playback_devices: outputs.total_found,
+        capture_devices: inputs.total_found,
     ))
-}
-
-/// Convenience wrapper for bounded playback (`Output`) device enumeration.
-pub fn list_playback_devices(
-    f: Foreign[Audio],
-    max_devices: u64,
-) -> Result[DeviceList, Error] waits {
-    enumerate_devices(f, Output, max_devices)
-}
-
-/// Convenience wrapper for bounded capture (`Input`) device enumeration.
-pub fn list_capture_devices(
-    f: Foreign[Audio],
-    max_devices: u64,
-) -> Result[DeviceList, Error] waits {
-    enumerate_devices(f, Input, max_devices)
 }

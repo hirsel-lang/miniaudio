@@ -1,8 +1,8 @@
 # hirsel.ai/sound_output
 
 A dedicated playback task for [sound producers](../sound/README.md#device-clocked-producer)
-using [miniaudio](../README.md). Only clients of this package need Clock,
-Tasks and the miniaudio Audio foreign grant together. The device package
+using [miniaudio](../README.md). Pass a `miniaudio.Context` to `open_output`. The playback task uses Clock,
+Tasks and the miniaudio Audio foreign grant. Linux discovery uses Net before launch. The device package
 retains its own grant boundary and sound stays grant-free.
 
 Create a 48 kHz stereo producer with a healthy initial period estimate,
@@ -40,5 +40,5 @@ format negotiation and physical output latency are outside this measurement.
 Run the two null-device laws from the repository root.
 
 ```sh
-hirsel test sound_output --all --frozen --rerun -j 1 --grant Tasks --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
+hirsel test sound_output --all --frozen -j 1 --grant Tasks --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```

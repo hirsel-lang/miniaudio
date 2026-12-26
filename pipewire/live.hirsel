@@ -1,0 +1,151 @@
+resource type Registration: send {
+    f: Foreign[miniaudio.Audio],
+    p: foreign.Ptr[miniaudio.DeviceHandle],
+} drop(r) {
+    service.stream_release(r.f, r.p)
+}
+
+pub opaque type LiveSession: send {
+    stream: Stream[Registration],
+    pod: Bytes,
+}
+
+fn register(
+    f: Foreign[miniaudio.Audio],
+    epoch: u64,
+    direction: u32,
+    capacity: u64,
+    props: Bytes,
+) -> Result[Registration, Error] waits {
+    let mut code: List[i32] = [0i32]
+    let Some(p) = service.stream_new(f, epoch, direction, capacity, props, mut code) else {
+        return Error(status(code[0]))
+    }
+    if code[0] != 0 {
+        service.stream_release(f, p)
+        return Error(status(code[0]))
+    }
+    match Registration(f: f, p: p) {
+        Ok(take r) => Ok(take r),
+        Error((_, (grant, handle))) => {
+            service.stream_release(grant, handle)
+            Error(Limit)
+        },
+    }
+}
+
+fn connect(mut r: Registration, target: u32, flags: u32, param: Bytes) -> i32 waits {
+    service.stream_connect(r.f, r.p, target, flags, param)
+}
+
+fn event(mut r: Registration, mut header: List[u64], mut pod: Bytes) -> i32 {
+    service.event(r.f, r.p, mut header, mut pod)
+}
+
+fn accept(mut r: Registration, epoch: u64, sequence: u64, running: u32) -> i32 {
+    service.accept(r.f, r.p, epoch, sequence, running)
+}
+
+fn push(mut r: Registration, pcm: Bytes) -> i32 {
+    service.push(r.f, r.p, pcm)
+}
+
+fn pull(mut r: Registration, mut pcm: Bytes) -> i32 {
+    service.pull(r.f, r.p, mut pcm)
+}
+
+fn stats(mut r: Registration, mut out: Bytes) -> i32 {
+    service.stats(r.f, r.p, mut out)
+}
+
+fn stop(mut r: Registration) -> i32 waits {
+    service.stop(r.f, r.p)
+}
+
+fn start_live(
+    f: Foreign[miniaudio.Audio],
+    take dev: Device,
+    devices: Inventory,
+) -> Result[Stream[Registration], Error] waits {
+    let calls: StreamCalls[
+        Registration,
+    ] = StreamCalls(
+        connect: connect,
+        event: event,
+        accept: accept,
+        push: push,
+        pull: pull,
+        stats: stats,
+        stop: stop,
+    )
+    open_stream(f, take dev, devices, register, take calls)
+}
+
+pub fn open_live(
+    f: Foreign[miniaudio.Audio],
+    take dev: Device,
+    devices: Inventory,
+) -> Result[LiveSession, Error] waits {
+    let pod = list.filled(65536, 0u8)
+    let stream = start_live(f, take dev, devices)?
+    Ok(LiveSession(stream: take stream, pod: take pod))
+}
+
+pub fn live_state(s: LiveSession) -> DeviceState noalloc {
+    owner_state(s.stream)
+}
+
+pub fn service_live(mut s: LiveSession) -> Result[DeviceState, Error] {
+    match drain_events(mut s.stream, mut s.pod, 33)? {
+        Empty => Ok(live_state(s)),
+        More => Ok(Connecting),
+        NeedPod(_) => Error(lose(mut s.stream.device, Protocol)),
+    }
+}
+
+pub fn push_live(mut s: LiveSession, pcm: Bytes) -> Result[u64, Error] {
+    let _ = service_live(mut s)?
+    owner_push(mut s.stream, pcm)
+}
+
+pub fn pull_live(mut s: LiveSession, mut pcm: Bytes) -> Result[u64, Error] {
+    let _ = service_live(mut s)?
+    owner_pull(mut s.stream, mut pcm)
+}
+
+pub fn live_stats_into(mut s: LiveSession, mut out: Bytes) -> Result[DeviceStats, Error] {
+    if list.len(out) != 40 {
+        return Error(BadArg)
+    }
+    if live_state(s) != Lost {
+        let _ = service_live(mut s)
+    }
+    owner_stats(mut s.stream, mut out)
+}
+
+pub fn stop_live(mut s: LiveSession) -> Result[(), Error] waits {
+    stop_stream(mut s.stream)
+}
+
+pub fn reopen_live(mut s: LiveSession, devices: Inventory) -> Result[(), Error] waits {
+    stop_live(mut s)?
+    let mode = s.stream.device.mode
+    let stride: u64 = if mode == Playback {
+        8
+    } else {
+        4
+    }
+    let target: DeviceTarget = match s.stream.device.target {
+        Id(id) => Id(string.from(id)),
+        SystemDefault => SystemDefault,
+    }
+    let mut dev = open_device_on(mode, take target, list.len(s.stream.device.ring.data) / stride)?
+    dev.epoch = s.stream.device.epoch
+    let next = start_live(s.stream.service.f, take dev, devices)?
+    s.stream = take next
+    Ok(())
+}
+
+pub fn close_live(take s: LiveSession) waits {
+    let _ = take s
+}

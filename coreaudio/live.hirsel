@@ -1,0 +1,213 @@
+pub opaque type CFText {}
+
+resource type TextRef {
+    f: Foreign[miniaudio.Audio],
+    p: foreign.Ptr[CFText],
+} drop(t) {
+    service.release_text(t.f, t.p)
+}
+
+resource type RegisteredIO: send {
+    f: Foreign[miniaudio.Audio],
+    p: foreign.Ptr[miniaudio.DeviceHandle],
+} drop(r) {
+    service.stream_release(r.f, r.p)
+}
+
+pub opaque type LiveSession: send {
+    f: Foreign[miniaudio.Audio],
+    owner: Owner[RegisteredIO],
+    token: RegistrationToken,
+}
+
+fn get_text(f: Foreign[miniaudio.Audio], p: Property) -> Result[TextRef, Error] waits {
+    let mut code: List[i32] = [0]
+    let Some(ref) = service.text_get(f, p.object, address_words(p), mut code) else {
+        checked_status(code[0])?
+        return Error(BadProperty)
+    }
+    if code[0] != 0 {
+        service.release_text(f, ref)
+        return Error(BackendError(code[0]))
+    }
+    match TextRef(f: f, p: ref) {
+        Ok(take t) => Ok(take t),
+        Error((_, (grant, raw))) => {
+            service.release_text(grant, raw)
+            Error(InvalidState)
+        },
+    }
+}
+
+fn utf8(t: TextRef, mut out: Bytes) -> u8 waits {
+    service.text_utf8(t.f, t.p, mut out)
+}
+
+fn release_text(take t: TextRef) waits {
+    let TextRef(f: f, p: p) = take t
+    service.release_text(f, p)
+}
+
+fn read_live(f: Foreign[miniaudio.Audio], address: Property) -> Result[Bytes, Error] waits {
+    read_property(
+        address,
+        scoped fn(op: PropertyCall, mut out: Bytes) -> Result[u64, Error] waits {
+            let mut size: List[u32] = [int.narrow(list.len(out))]
+            let code = match op {
+                AudioObjectGetPropertyDataSize(
+                    p,
+                ) => service.property_size(f, p.object, address_words(p), mut size),
+                AudioObjectGetPropertyData(
+                    p,
+                ) => service.property_get(f, p.object, address_words(p), mut size, mut out),
+            }
+            checked_status(code)?
+            Ok(int.widen(size[0]))
+        },
+        scoped fn(p: Property) -> Result[TextRef, Error] waits {
+            get_text(f, p)
+        },
+        utf8,
+        release_text,
+    )
+}
+
+pub fn enumerate_live(
+    f: Foreign[miniaudio.Audio],
+    mode: DeviceMode,
+    limit: u64,
+) -> Result[DeviceList, Error] waits {
+    enumerate_devices(
+        mode,
+        limit,
+        scoped fn(p: Property) -> Result[Bytes, Error] waits {
+            read_live(f, p)
+        },
+    )
+}
+
+fn create(f: Foreign[miniaudio.Audio], plan: Setup) -> Result[RegisteredIO, Error] waits {
+    let mut code: List[i32] = [0]
+    let Some(
+        p,
+    ) = service.create_io(
+        f,
+        plan.object,
+        plan.direction,
+        plan.rate,
+        plan.widths,
+        plan.capacity,
+        mut code,
+    ) else {
+        checked_status(code[0])?
+        return Error(BadProperty)
+    }
+    if code[0] != 0 {
+        service.stream_release(f, p)
+        return Error(BackendError(code[0]))
+    }
+    match RegisteredIO(f: f, p: p) {
+        Ok(take r) => Ok(take r),
+        Error((_, (grant, raw))) => {
+            service.stream_release(grant, raw)
+            Error(InvalidState)
+        },
+    }
+}
+
+fn control(r: RegisteredIO, op: Command) -> i32 waits {
+    match op {
+        SetUsage(p, data) => service.set_usage(r.f, r.p, address_words(p), data),
+        StartIO => service.start_io(r.f, r.p),
+        StopIO => service.stop_io(r.f, r.p),
+        DestroyIO => service.destroy_io(r.f, r.p),
+    }
+}
+
+fn push(r: RegisteredIO, pcm: Bytes) -> i32 {
+    service.push(r.f, r.p, pcm)
+}
+
+fn pull(r: RegisteredIO, mut pcm: Bytes) -> i32 {
+    service.pull(r.f, r.p, mut pcm)
+}
+
+fn stats(r: RegisteredIO, mut out: Bytes) -> i32 {
+    service.stats(r.f, r.p, mut out)
+}
+
+fn release_io(take r: RegisteredIO) waits {
+    let RegisteredIO(f: f, p: p) = take r
+    service.stream_release(f, p)
+}
+
+fn start_live(
+    f: Foreign[miniaudio.Audio],
+    mut owner: Owner[RegisteredIO],
+) -> Result[RegistrationToken, Error] waits {
+    start_registered(
+        mut owner,
+        scoped fn(p: Property) -> Result[Bytes, Error] waits {
+            read_live(f, p)
+        },
+        scoped fn(plan: Setup) -> Result[RegisteredIO, Error] waits {
+            create(f, plan)
+        },
+        control,
+        push,
+        release_io,
+    )
+}
+
+pub fn open_live(
+    f: Foreign[miniaudio.Audio],
+    take dev: Device,
+) -> Result[LiveSession, Error] waits {
+    let ready: Result[Owner[RegisteredIO], (Error, Device)] = handover(take dev)
+    let mut owner = match take ready {
+        Ok(take o) => take o,
+        Error((e, _)) => return Error(e),
+    }
+    let token = start_live(f, mut owner)?
+    Ok(LiveSession(f: f, owner: take owner, token: token))
+}
+
+pub fn live_state(s: LiveSession) -> DeviceState noalloc {
+    registration_state(s.owner)
+}
+
+pub fn service_live(mut s: LiveSession) -> DeviceState waits {
+    let f = s.f
+    refresh_registration(
+        mut s.owner,
+        scoped fn(p: Property) -> Result[Bytes, Error] waits {
+            read_live(f, p)
+        },
+    )
+}
+
+pub fn push_live(mut s: LiveSession, pcm: Bytes) -> Result[u64, Error] {
+    push_registered(mut s.owner, s.token, pcm, push)
+}
+
+pub fn pull_live(mut s: LiveSession, mut pcm: Bytes) -> Result[u64, Error] {
+    pull_registered(mut s.owner, s.token, mut pcm, pull)
+}
+
+pub fn live_stats_into(mut s: LiveSession, mut out: Bytes) -> Result[DeviceStats, Error] {
+    registered_stats_into(mut s.owner, s.token, mut out, stats)
+}
+
+pub fn stop_live(mut s: LiveSession) -> Result[(), Error] waits {
+    stop_registered(mut s.owner, control, release_io)
+}
+
+pub fn reopen_live(mut s: LiveSession) -> Result[(), Error] waits {
+    stop_live(mut s)?
+    s.token = start_live(s.f, mut s.owner)?
+    Ok(())
+}
+
+pub fn close_live(take s: LiveSession) waits {
+    let _ = take s
+}

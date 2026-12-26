@@ -27,14 +27,16 @@ fn abs_f64(x: f64) -> f64 {
 }
 
 /// Ring round trip without a device: frames pushed below capacity are
-/// read in order by the null-backend callback with zero loss, and frames pushed
+/// read in order by the null device with zero loss, and frames pushed
 /// above capacity are counted in `playback_overruns`.
 /// Catches: broken SPSC ring indexing, lost/reordered frames below capacity, or
 /// uncounted overruns when pushing above ring capacity into the null backend.
 @test
 fn law_ring_round_trip_without_device(
-    f: Foreign[miniaudio.Audio],
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
 ) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let ring_frames: u64 = 256
     let channels: u64 = 2
     let mut dev = miniaudio.open_device(f, Playback, channels, ring_frames, true)?
@@ -51,7 +53,7 @@ fn law_ring_round_trip_without_device(
     let batch_bytes = pack_f32_le(in_samples)
     let pushed = miniaudio.push_playback(mut dev, batch_bytes)?
     assert(pushed == batch_frames)
-    let stats_below = miniaudio.device_stats(dev)?
+    let stats_below = miniaudio.device_stats(mut dev)?
     assert(stats_below.playback_overruns == 0)
     // Push another 256 frames while device is stopped so capacity (256) is
     // exceeded by 128 frames -> must count exact overrun without losing earlier data.
@@ -62,9 +64,9 @@ fn law_ring_round_trip_without_device(
     let over_bytes = pack_f32_le(over_samples)
     let pushed_over = miniaudio.push_playback(mut dev, over_bytes)?
     assert(pushed_over == 128)
-    let stats_over = miniaudio.device_stats(dev)?
+    let stats_over = miniaudio.device_stats(mut dev)?
     assert(stats_over.playback_overruns == 128)
-    // Start the null-backend device thread and wait until its callback drains
+    // Start the null device clock and wait until its callback drains
     // at least the first 128 frames into the null-consumed tap ring.
     miniaudio.start_device(mut dev)?
     let mut collected: List[f32] = list.with_capacity(batch_frames * channels)
@@ -83,7 +85,7 @@ fn law_ring_round_trip_without_device(
     }
     miniaudio.stop_device(mut dev)?
     assert(list.len(collected) == batch_frames * channels)
-    // Every frame read by the null-backend callback must match the pushed frames in order.
+    // Every frame read by the null device must match the pushed frames in order.
     for m in 0u64 .. (batch_frames * channels) {
         let diff = abs_f64(float.widen(collected[m]) - float.widen(in_samples[m]))
         assert(float.lt(diff, 1e-6))
@@ -100,8 +102,10 @@ fn law_ring_round_trip_without_device(
 /// daemon/hardware is present.
 @test
 fn law_backend_availability_reporting(
-    f: Foreign[miniaudio.Audio],
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
 ) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let avail = miniaudio.backend_availability(f)?
     assert(avail.null_available)
     let host_is_native = match avail.host_backend {
@@ -127,7 +131,42 @@ fn law_backend_availability_reporting(
 /// Catches: unbounded native allocations, missing `MAX_DEVICES` validation,
 /// wrong `truncated` flag when capped, or oversized/empty device metadata fields.
 @test
-fn law_device_enumeration_bounds(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] waits {
+fn law_device_enumeration_bounds(
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    let mut f = miniaudio.Context(audio: audio, clock: c, registry: None)
+    if target.os == (Linux : target.Os) {
+        let mut nodes: List[pipewire.DeviceInfo] = []
+        for i in 0u64 .. 64 {
+            list.push(
+                mut nodes,
+                pipewire.DeviceInfo(
+                    id: "output-\(i)",
+                    name: "",
+                    global_id: int.narrow(i),
+                    serial: i + 1,
+                    channels: 2,
+                    sample_rate: 48000,
+                    is_default: i == 1,
+                ),
+            )
+        }
+        f
+            .registry = Some(pipewire.Inventory(
+            playback: pipewire.DeviceList(devices: take nodes, total_found: 67, truncated: true),
+            capture: pipewire.DeviceList(devices: [], total_found: 0, truncated: false),
+        ))
+        for limit in 0u64 .. 65 {
+            let got = miniaudio.list_playback_devices(f, limit)?
+            assert(got.total_found == 67 && got.truncated && list.len(got.devices) == limit)
+            for i in 0u64 .. limit {
+                assert(
+                    got.devices[i].name == "output-\(i)" && got.devices[i].is_default == (i == 1),
+                )
+            }
+        }
+    }
     match miniaudio.enumerate_devices(f, Output, miniaudio.MAX_DEVICES + 1) {
         Error(BadArg) => (),
         _ => return Error(InvalidState),
@@ -178,8 +217,10 @@ fn law_device_enumeration_bounds(f: Foreign[miniaudio.Audio]) -> Result[(), mini
 /// records, or backend status mismatch between enumeration and availability.
 @test
 fn law_default_device_flags_unique(
-    f: Foreign[miniaudio.Audio],
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
 ) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let avail = miniaudio.backend_availability(f)?
     let outs = miniaudio.list_playback_devices(f, miniaudio.MAX_DEVICES)?
     let ins = miniaudio.list_capture_devices(f, miniaudio.MAX_DEVICES)?
@@ -217,8 +258,10 @@ fn law_default_device_flags_unique(
 /// subsequent null-backend device creation.
 @test
 fn law_headless_enumeration_repeated_and_null_safe(
-    f: Foreign[miniaudio.Audio],
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
 ) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     for _ in 0u64 .. 4u64 {
         let avail = miniaudio.backend_availability(f)?
         assert(avail.null_available)
@@ -241,13 +284,15 @@ fn law_headless_enumeration_repeated_and_null_safe(
 /// start/stop/stats lifecycle for null devices.
 @test
 fn law_null_backend_clean_init_and_lifecycle(
-    f: Foreign[miniaudio.Audio],
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
 ) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let modes: List[miniaudio.DeviceMode] = [Playback, Capture, Duplex]
     for i in 0u64 .. list.len(modes) {
         let mut dev = miniaudio.open_device(f, modes[i], 2, 256, true)?
         miniaudio.start_device(mut dev)?
-        let stats = miniaudio.device_stats(dev)?
+        let stats = miniaudio.device_stats(mut dev)?
         assert(stats.playback_underruns <= stats.callback_frames_total)
         miniaudio.stop_device(mut dev)?
         miniaudio.close_device(take dev)
@@ -258,15 +303,16 @@ fn law_null_backend_clean_init_and_lifecycle(
 /// Law (starved and flooded null devices): a playback device asked for more frames than
 /// were pushed plays each pushed frame once and counts every other frame as an underrun; a
 /// capture device nobody reads keeps the first ring of frames, counts every later frame as
-/// an overrun, and counts the shortfall of a longer read as an underrun. Stopping joins the
-/// device thread, so the counts are exact.
+/// an overrun, and counts the shortfall of a longer read as an underrun. Stopping freezes the
+/// device clock, so the counts are exact.
 /// Catches: a callback that repeats or drops queued frames when it runs short, or a partial
 /// period counted as wholly played, wholly missing or not at all.
 @test
 fn law_starved_and_flooded_frames_are_counted(
-    f: Foreign[miniaudio.Audio],
+    audio: Foreign[miniaudio.Audio],
     c: Clock,
 ) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     // 700 frames end part way through the third 256-frame period.
     let mut samples: List[f32] = list.new()
     for i in 1u64 .. 1401 {
@@ -277,11 +323,11 @@ fn law_starved_and_flooded_frames_are_counted(
     let mut out = miniaudio.open_device(f, Playback, 2, 1024, true)?
     assert(miniaudio.push_playback(mut out, pcm)? == 700)
     miniaudio.start_device(mut out)?
-    while miniaudio.device_stats(out)?.callback_frames_total < 1024 {
+    while miniaudio.device_stats(mut out)?.callback_frames_total < 1024 {
         std.clock.sleep_ns(c, 1_000_000)
     }
     miniaudio.stop_device(mut out)?
-    let played = miniaudio.device_stats(out)?
+    let played = miniaudio.device_stats(mut out)?
     assert(played.callback_frames_total - played.playback_underruns == 700)
     assert(played.playback_overruns == 0)
     let mut heard = zero_bytes(1024 * 8)
@@ -289,20 +335,43 @@ fn law_starved_and_flooded_frames_are_counted(
     assert(list.slice(heard, 0, 700 * 8) == list.slice(pcm, 0, 700 * 8))
     let mut inp = miniaudio.open_device(f, Capture, 2, 600, true)?
     miniaudio.start_device(mut inp)?
-    while miniaudio.device_stats(inp)?.callback_frames_total < 1024 {
+    while miniaudio.device_stats(mut inp)?.callback_frames_total < 1024 {
         std.clock.sleep_ns(c, 1_000_000)
     }
     miniaudio.stop_device(mut inp)?
-    let recorded = miniaudio.device_stats(inp)?
+    let recorded = miniaudio.device_stats(mut inp)?
     assert(recorded.callback_frames_total - recorded.capture_overruns == 600)
     assert(recorded.capture_underruns == 0)
     assert(miniaudio.pull_capture(mut inp, mut heard)? == 600)
-    assert(miniaudio.device_stats(inp)?.capture_underruns == 424)
+    assert(miniaudio.device_stats(mut inp)?.capture_underruns == 424)
+    for capacity in [64u64, 255u64, 257u64, 512u64, 699u64] {
+        let mut d = miniaudio.open_device(f, Duplex, 2, capacity, true)?
+        for _ in 0u64 .. 2 {
+            assert(miniaudio.push_playback(mut d, pcm)? == capacity)
+            miniaudio.start_device(mut d)?
+            std.clock.sleep_ns(c, 20000000)
+            miniaudio.stop_device(mut d)?
+            let stats = miniaudio.device_stats_into(mut d, mut heard)?
+            assert(stats.callback_frames_total >= capacity)
+            assert(stats.playback_overruns == 700 - capacity)
+            assert(stats.playback_underruns == stats.callback_frames_total - capacity)
+            assert(stats.capture_overruns == stats.playback_underruns)
+            assert(list.word_le(heard, 32) == stats.callback_frames_total)
+            assert(miniaudio.pull_null_consumed(mut d, mut heard)? == capacity)
+            assert(list.slice(heard, 0, capacity * 8) == list.slice(pcm, 0, capacity * 8))
+            assert(miniaudio.pull_capture(mut d, mut heard)? == capacity)
+            assert(list.slice(heard, 0, capacity * 8) == zero_bytes(capacity * 8))
+        }
+    }
     Ok(())
 }
 
 @test
-fn law_named_target_validation(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] waits {
+fn law_named_target_validation(
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     match miniaudio.open_device_on(f, Playback, Id("sink"), 2, 256, true) {
         Error(BadArg) => {},
         _ => assert(false),
@@ -320,18 +389,22 @@ fn law_named_target_validation(f: Foreign[miniaudio.Audio]) -> Result[(), miniau
         _ => assert(false),
     }
     let mut dev = miniaudio.open_device_on(f, Duplex, SystemDefault, 2, 256, true)?
-    assert(miniaudio.device_state(dev) == Stopped)
+    assert(miniaudio.device_state(mut dev) == Stopped)
     miniaudio.start_device(mut dev)?
-    assert(miniaudio.device_state(dev) == Running)
+    assert(miniaudio.device_state(mut dev) == Running)
     miniaudio.stop_device(mut dev)?
-    assert(miniaudio.device_state(dev) == Stopped)
+    assert(miniaudio.device_state(mut dev) == Stopped)
     Ok(())
 }
 
 @test
-fn law_named_capture_is_lazy(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudio.Error] waits {
+fn law_named_capture_is_lazy(
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let mut dev = miniaudio.open_device_on(f, Capture, Id("hma-test-absent"), 1, 256, false)?
-    assert(miniaudio.device_state(dev) == Stopped)
+    assert(miniaudio.device_state(mut dev) == Stopped)
     let mut buf = zero_bytes(256)
     assert(miniaudio.pull_capture(mut dev, mut buf)? == 0)
     let ins = miniaudio.list_capture_devices(f, 2)?
@@ -340,10 +413,10 @@ fn law_named_capture_is_lazy(f: Foreign[miniaudio.Audio]) -> Result[(), miniaudi
             Error(Unknown(-6)) => {},
             _ => assert(false),
         }
-        assert(miniaudio.device_state(dev) == Stopped)
+        assert(miniaudio.device_state(mut dev) == Stopped)
         assert(miniaudio.pull_capture(mut dev, mut buf)? == 0)
     }
-    assert(miniaudio.device_stats(dev)?.callback_frames_total == 0)
+    assert(miniaudio.device_stats(mut dev)?.callback_frames_total == 0)
     Ok(())
 }
 
@@ -368,41 +441,41 @@ fn virtual_pair(devices: miniaudio.DeviceList, target: String, other: String) ->
 // The private graph owner observes both links, then removes both selected nodes.
 @test
 fn law_virtual_named_unplug(
-    f: Foreign[miniaudio.Audio],
+    audio: Foreign[miniaudio.Audio],
     c: Clock,
+    n: Net,
 ) -> Result[(), miniaudio.Error] waits {
+    let f = miniaudio.discover(audio, c, n)?
     let outs = miniaudio.list_playback_devices(f, 2)?
     let ins = miniaudio.list_capture_devices(f, 2)?
-    if !virtual_pair(outs, "hma-test-sink", "hma-default-sink")
-        || !virtual_pair(ins, "hma-test-source", "hma-default-source") {
-        return Ok(())
-    }
-    let mut wrong = miniaudio.open_device_on(f, Capture, Id("hma-test-sink"), 2, 256, false)?
+    assert(virtual_pair(outs, "hma-test-sink", "hma-default-sink"))
+    assert(virtual_pair(ins, "hma-test-source", "hma-default-source"))
+    let mut wrong = miniaudio.open_device_on(f, Capture, Id("hma-test-sink"), 1, 256, false)?
     match miniaudio.start_device(mut wrong) {
         Error(Unknown(-6)) => {},
         _ => assert(false),
     }
-    assert(miniaudio.device_stats(wrong)?.callback_frames_total == 0)
+    assert(miniaudio.device_stats(mut wrong)?.callback_frames_total == 0)
     let mut out = miniaudio.open_device_on(f, Playback, Id("hma-test-sink"), 2, 4096, false)?
-    let mut inp = miniaudio.open_device_on(f, Capture, Id("hma-test-source"), 2, 4096, false)?
+    let mut inp = miniaudio.open_device_on(f, Capture, Id("hma-test-source"), 1, 4096, false)?
     miniaudio.start_device(mut out)?
     miniaudio.start_device(mut inp)?
-    assert(miniaudio.device_state(out) == Running && miniaudio.device_state(inp) == Running)
+    assert(miniaudio.device_state(mut out) == Running && miniaudio.device_state(mut inp) == Running)
     let mut pcm = zero_bytes(512)
     assert(miniaudio.push_playback(mut out, pcm)? > 0)
     let mut polls: u64 = 0
     while polls < 500
-        && (miniaudio.device_state(out) != Lost || miniaudio.device_state(inp) != Lost) {
+        && (miniaudio.device_state(mut out) != Lost || miniaudio.device_state(mut inp) != Lost) {
         std.clock.sleep_ns(c, 10_000_000)
         polls = polls + 1
     }
-    assert(miniaudio.device_state(out) == Lost && miniaudio.device_state(inp) == Lost)
-    let played = miniaudio.device_stats(out)?.callback_frames_total
-    let recorded = miniaudio.device_stats(inp)?.callback_frames_total
+    assert(miniaudio.device_state(mut out) == Lost && miniaudio.device_state(mut inp) == Lost)
+    let played = miniaudio.device_stats(mut out)?.callback_frames_total
+    let recorded = miniaudio.device_stats(mut inp)?.callback_frames_total
     assert(played > 0 && recorded > 0)
     std.clock.sleep_ns(c, 250_000_000)
-    assert(miniaudio.device_stats(out)?.callback_frames_total == played)
-    assert(miniaudio.device_stats(inp)?.callback_frames_total == recorded)
+    assert(miniaudio.device_stats(mut out)?.callback_frames_total == played)
+    assert(miniaudio.device_stats(mut inp)?.callback_frames_total == recorded)
     match miniaudio.pull_capture(mut inp, mut pcm) {
         Error(InvalidState) => {},
         _ => assert(false),
@@ -416,11 +489,46 @@ fn law_virtual_named_unplug(
         _ => assert(false),
     }
     miniaudio.stop_device(mut inp)?
-    assert(miniaudio.device_state(inp) == Stopped)
+    assert(miniaudio.device_state(mut inp) == Stopped)
     assert(miniaudio.pull_capture(mut inp, mut pcm)? == 0)
-    match miniaudio.start_device(mut inp) {
+    match miniaudio.reopen_device(mut inp, miniaudio.discover(audio, c, n)?) {
         Error(Unknown(-6)) => {},
         _ => assert(false),
     }
+    Ok(())
+}
+
+@test
+fn law_live_output_reopen(
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
+) -> Result[(), miniaudio.Error] waits {
+    let ctx = miniaudio.Context(audio: audio, clock: c, registry: None)
+    let endpoints = miniaudio.list_playback_devices(ctx, 64)?
+    assert(endpoints.total_found > 0)
+    let mut out = miniaudio.open_device(ctx, Playback, 2, 8192, false)?
+    let silence = zero_bytes(8192 * 8)
+    for attempt in 0u64 .. 2 {
+        if attempt == 0 {
+            assert(miniaudio.push_playback(mut out, silence)? == 8192)
+            miniaudio.start_device(mut out)?
+        } else {
+            miniaudio.reopen_device(mut out, ctx)?
+            assert(miniaudio.push_playback(mut out, silence)? > 0)
+        }
+        let deadline = host.mono_ns(c) + 2000000000
+        while miniaudio.device_stats(mut out)?.callback_frames_total == 0
+            && host.mono_ns(c) < deadline {
+            std.clock.sleep_ns(c, 10000000)
+        }
+        let stats = miniaudio.device_stats(mut out)?
+        assert(
+            stats.callback_frames_total > 0
+                && stats.playback_underruns <= stats.callback_frames_total,
+        )
+        assert(miniaudio.refresh_device(mut out) == Running)
+    }
+    miniaudio.stop_device(mut out)?
+    miniaudio.close_device(take out)
     Ok(())
 }

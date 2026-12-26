@@ -3,7 +3,7 @@ pkg_v1.Workspace(
     root_package: Some(Package(
         name: "hirsel.ai/miniaudio",
         version: "1.2.1",
-        min_hirsel: "0.5.1",
+        min_hirsel: "0.6.0",
         description: Some(
             "Native 48 kHz playback and capture on PipeWire, CoreAudio and null devices.",
         ),
@@ -11,37 +11,81 @@ pkg_v1.Workspace(
         charge: ChargeV1,
         sources: [
             ("miniaudio.hirsel", "miniaudio"),
-            ("native.hirsel", "native"),
+            ("pipewire/live.hirsel", "pipewire"),
+            ("pipewire/registry.hirsel", "pipewire"),
+            ("pipewire/spa.hirsel", "pipewire"),
+            ("pipewire/device.hirsel", "pipewire"),
+            ("pipewire/stream.hirsel", "pipewire"),
+            ("coreaudio/live.hirsel", "coreaudio"),
+            ("coreaudio/hal.hirsel", "coreaudio"),
+            ("coreaudio/device.hirsel", "coreaudio"),
+            ("coreaudio/owner.hirsel", "coreaudio"),
+            ("coreaudio/pcm.hirsel", "coreaudio"),
+            ("native.hirsel", "service"),
         ],
         dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
         tests: Some(Tests(
             sources: [("tests.hirsel", "tests")],
             root_limit: Some(134217728),
             grants: [Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio")],
-            runs: [],
+            runs: [
+                ("hirsel.ai/miniaudio@1/tests/law_live_output_reopen", TestRun(
+                    group: Some("coreaudio"),
+                    grant_change: None,
+                )),
+                ("hirsel.ai/miniaudio@1/tests/law_virtual_named_unplug", TestRun(
+                    group: Some("pipewire"),
+                    grant_change: Some(ReplaceNonDir([
+                        Clock,
+                        Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
+                        Net(UnixRoot(label: "pw", path: "/run/pipewire")),
+                        Net(UnixConnect(label: "pw", path: "pipewire-0")),
+                    ])),
+                )),
+            ],
         )),
         foreign: Some([
-            (
-                "native",
-                Native(
-                    symbols: "hma_",
-                    thread: Some(Any),
-                    archives: [
-                        ArchiveFile(
-                            target: "x86_64-unknown-linux-gnu",
-                            file: "native/x86_64-unknown-linux-gnu/libhirsel_miniaudio.a",
-                            sha256: "abfd8c14fa995ee83423f52be7547fed1a811ef325aa389195c4e8183b74c631",
-                            system: Some(["pipewire-0.3"]),
-                        ),
-                        ArchiveFile(
-                            target: "aarch64-apple-darwin",
-                            file: "native/aarch64-apple-darwin/libhirsel_miniaudio.a",
-                            sha256: "167fdf7d2a77a376546efbcf370cbc3d58a34a0346496c15a6a671ac238a95b3",
-                            system: Some(["CoreAudio", "AudioToolbox", "CoreFoundation"]),
-                        ),
-                    ],
-                ),
-            ),
+            ("service", System(
+                symbols: "hma_",
+                thread: Some(Any),
+                targets: [
+                    SystemTarget(
+                        target: "x86_64-unknown-linux-gnu",
+                        system: ["pipewire-0.3"],
+                        bindings: [
+                            ("accept", "pipewire-0.3.pcm.accept"),
+                            ("stream_connect", "pipewire-0.3.pcm.connect"),
+                            ("event", "pipewire-0.3.pcm.event"),
+                            ("stream_new", "pipewire-0.3.pcm.open"),
+                            ("pull", "pipewire-0.3.pcm.pull"),
+                            ("push", "pipewire-0.3.pcm.push"),
+                            ("stream_release", "pipewire-0.3.pcm.release"),
+                            ("stats", "pipewire-0.3.pcm.stats"),
+                            ("stop", "pipewire-0.3.pcm.stop"),
+                        ],
+                    ),
+                    SystemTarget(
+                        target: "aarch64-apple-darwin",
+                        system: ["CoreAudio", "CoreFoundation"],
+                        bindings: [
+                            ("create_io", "CoreAudio.AudioDeviceCreateIOProcID"),
+                            ("destroy_io", "CoreAudio.AudioDeviceDestroyIOProcID"),
+                            ("start_io", "CoreAudio.AudioDeviceStart"),
+                            ("stop_io", "CoreAudio.AudioDeviceStop"),
+                            ("property_get", "CoreAudio.AudioObjectGetPropertyData"),
+                            ("text_get", "CoreAudio.AudioObjectGetPropertyData.text"),
+                            ("property_size", "CoreAudio.AudioObjectGetPropertyDataSize"),
+                            ("set_usage", "CoreAudio.AudioObjectSetPropertyData.usage"),
+                            ("pull", "CoreAudio.pcm.pull"),
+                            ("push", "CoreAudio.pcm.push"),
+                            ("stream_release", "CoreAudio.pcm.release"),
+                            ("stats", "CoreAudio.pcm.stats"),
+                            ("release_text", "CoreFoundation.CFRelease"),
+                            ("text_utf8", "CoreFoundation.CFStringGetCString.utf8"),
+                        ],
+                    ),
+                ],
+            )),
         ]),
     )),
 )

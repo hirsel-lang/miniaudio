@@ -1,4 +1,4 @@
-pub opaque type RegistrationToken: key {
+pub opaque type RegistrationToken: key + send {
     owner: Unique,
     number: u64,
 }
@@ -14,7 +14,7 @@ pub type Setup {
 
 pub type Command = SetUsage(Property, Bytes) | StartIO | StopIO | DestroyIO
 
-pub opaque type Owner[R] {
+pub opaque type Owner[R]: send {
     device: Device,
     identity: Unique,
     serial: u64,

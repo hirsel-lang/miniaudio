@@ -52,7 +52,13 @@ fn test_output(
     )
     let mut p = result.unwrap(sound.producer(take plan, start, sound.policy(8192)))
     result.unwrap(sound.enqueue(mut p, sound.Event(epoch: 3, frame: 0, slot: 0, action: Start)))
-    sound_output.open_output(f, clock, SystemDefault, true, take p, [])
+    sound_output.open_output(
+        miniaudio.Context(audio: f, clock: clock, registry: None),
+        SystemDefault,
+        true,
+        take p,
+        [],
+    )
 }
 
 type Trigger: send {

@@ -59,9 +59,9 @@ defaults_ready() {
 }
 until_true "the default devices were not selected" defaults_ready
 
-"$compiler" test "$repo" --all --locked --rerun --test-timeout 60 \
+"$compiler" test "$repo" --all --locked --test-timeout 60 \
     --exact hirsel.ai/miniaudio@1/tests/law_virtual_named_unplug \
-    --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio > "$work/law.log" 2>&1 &
+    --grant Clock --grant Net --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio > "$work/law.log" 2>&1 &
 law=$!
 pids+=("$law")
 links=

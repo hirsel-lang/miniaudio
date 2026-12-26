@@ -1,8 +1,8 @@
 # CoreAudio HAL for Hirsel
 
 `hirsel.ai/coreaudio@1` provides HAL negotiation, a registration owner and a
-virtual device. It depends only on the toolchain. **Physical devices still need
-the Darwin System provider and generated native IOProc.** The virtual IOProc
+virtual device. It depends only on the toolchain. The [root package](../README.md) includes the [live adapter](live.hirsel)
+and binds the Darwin System provider and generated native IOProc. The virtual IOProc
 runs exclusively in Hirsel tests and simulations. Never call Hirsel or touch a
 Hirsel value, loan, channel, Latest or runtime state on the HAL callback thread.
 
@@ -60,10 +60,9 @@ callbacks and [the owner API](owner.hirsel) for full signatures.
 
 ## Darwin binding
 
-The planned grant is `Foreign=hirsel.ai/coreaudio@1/coreaudio/HalService` on
-`Any`. The current manifest declares no provider. Use the typed resource wrapper
-as `R`, with the grant and registration handle and an unconditional release on
-drop. The runtime must prevent future callback entry and drain active callbacks
+The root package uses `Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio` on
+`Any`. Its `RegisteredIO` resource holds the grant and registration handle,
+and releases unconditionally on drop. The runtime must prevent future callback entry and drain active callbacks
 before freeing storage, including on partial setup, cancellation and run end.
 
 - `read_property` uses selector, scope and element in that order. Data is

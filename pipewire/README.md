@@ -1,6 +1,6 @@
 # PipeWire audio for Linux
 
-`hirsel.ai/pipewire@1` uses only the Hirsel toolchain. The registry client connects directly to a native PipeWire socket. The package prepares the stream arguments and implements the owner protocol. Live playback and capture still require the toolchain's System provider and native PCM registration. Opening a Device alone performs no audio I/O.
+`hirsel.ai/pipewire@1` uses only the Hirsel toolchain. The registry client connects directly to a native PipeWire socket. The package prepares the stream arguments and implements the owner protocol. The [root package](../README.md) includes the [live adapter](live.hirsel) and binds the toolchain's System provider for native PCM registration. Opening a Device alone performs no audio I/O.
 
 ## List and select devices
 
@@ -29,7 +29,7 @@ Stats status 0 and 1 both deliver a complete snapshot. Status 1 latches `Lost` a
 
 **No Hirsel code runs on the real-time thread.** The generated native callback alone touches the OS buffers and preallocated native PCM storage. It must requeue each dequeued buffer exactly once, including rejected buffers. It cannot touch a Hirsel value or call-scoped loan. `process_capture` and `process_playback` are virtual references only.
 
-The future `Foreign[pipewire.StreamService]` grant and its handle belong in one registration resource. A failed stop retains the registration for retry. The native release must establish quiescence and prevent future callback entry before freeing storage, including on setup failure and cancellation. Only after a successful stop may the owner reclaim the device and reconnect using fresh inventory and a new epoch.
+The live adapter keeps the `Foreign[miniaudio.Audio]` grant and its handle in one registration resource. A failed stop retains the registration for retry. The native release must establish quiescence and prevent future callback entry before freeing storage, including on setup failure and cancellation. Only after a successful stop may the owner reclaim the device and reconnect using fresh inventory and a new epoch.
 
 ## Focused checks
 

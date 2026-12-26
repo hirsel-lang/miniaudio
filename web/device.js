@@ -1,5 +1,5 @@
 // Browser device target for hirsel.ai/miniaudio: the same counters, partial
-// accept and refusals as the native device (c/device.c), on an AudioWorklet.
+// accept and refusals as the native device, on an AudioWorklet.
 //
 // The mixer renders on the main thread (or in a compute module) into
 // `pushPlayback`. Accepted frames enter a staging ring of `ringFrames` frames,

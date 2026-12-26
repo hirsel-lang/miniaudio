@@ -8,66 +8,75 @@ See the [prepared graph example](sound/README.md#prepared-stereo-graphs), [nativ
 
 ## Device I/O
 
-The native device API supports mono and stereo playback, capture, and duplex I/O.
-Call `backend_availability` to inspect the compiled host backend (`PipeWire` or
-`CoreAudio`), whether it is currently reachable with audio endpoints, and the
-deterministic `Null` fallback. Call `enumerate_devices` (or `list_playback_devices`
-/ `list_capture_devices`) for bounded endpoint metadata up to `MAX_DEVICES` (64).
-Pass an audio grant to `open_device` for the system default, or pass
-`SystemDefault` or `Id(info.id)` to `open_device_on` after the mode. Both calls
-allocate the rings. Only `start_device` contacts PipeWire or CoreAudio. Use an
-ID from the matching direction. Playback and capture accept a single ID.
-Duplex and the timed null backend require `SystemDefault`. Empty IDs, embedded
-NUL bytes and IDs longer than 128 UTF-8 bytes return `BadArg`.
+The root package uses the Hirsel **System** provider on x86-64 Linux
+(PipeWire 0.3.65+) and Apple Silicon macOS (CoreAudio and CoreFoundation).
+It contains no native archive. Use a toolchain with System foreign linking.
+The separate [PipeWire](pipewire/README.md) and [HAL](coreaudio/README.md)
+manifests still exercise their virtual protocols without the live bindings.
 
-A missing ID or wrong direction at start returns `Unknown(-6)`. A backend that
-cannot connect or establish the requested route returns `BackendError`.
-A failed start leaves the device `Stopped`. A named stream never falls back
-to the default. If its endpoint or link disappears, `device_state(dev)`
-changes from `Running` to `Lost` and PCM transfers and repeated starts return
-`InvalidState`. Call `stop_device` to clear the loss and discard buffered PCM,
-then start again to resolve the same ID. Close and reopen to change targets.
+Use dependency authority `[Clock, Foreign, Net]` and grant `Clock` and
+`Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio`. Linux discovery also needs
+`--grant "Net=UnixRoot pw $XDG_RUNTIME_DIR;UnixConnect pw pipewire-0"`.
+The socket must address the same server as the host PipeWire service.
+Use `miniaudio.discover(audio, clock, net)?` on Linux. For macOS or timed
+null I/O use `miniaudio.Context(audio: audio, clock: clock, registry: None)`.
+No socket is opened by the null path.
 
-Each callback only reads or writes archive-owned PCM rings and atomic counters. The
-null backend starts a pthread. PipeWire owns the stream callbacks on its thread
-loop, and AudioToolbox owns the AudioQueue callbacks. Stop and close join the null
-worker, or stop and dispose the host streams before their ring memory is freed.
-Device startup, stop, and close may wait.
-
-Linux images that reach the device API link `libpipewire-0.3.so.0` (0.3.65 or later).
-The DSP alone needs no system audio library.
-
-## Build and test
-
-Rebuild the Linux archive with the pinned Hirsel LLVM and PipeWire development headers.
-
-```sh
-LLVM_PREFIX=/path/to/llvm ./build.sh
+```hirsel
+let ctx = miniaudio.discover(audio, clock, net)?
+let endpoints = miniaudio.list_playback_devices(ctx, 64)?
+let mut out = miniaudio.open_device(ctx, Playback, 2, 8192, false)?
+let primed = miniaudio.push_playback(mut out, first_block)?
+miniaudio.start_device(mut out)?
+let stats = miniaudio.device_stats(mut out)?
+miniaudio.stop_device(mut out)?
+miniaudio.close_device(take out)
 ```
 
-Rebuild the Darwin archive with Hirsel's Darwin foreign kit and a local macOS SDK.
+Discovery takes a bounded snapshot. `backend_availability`,
+`list_playback_devices` and `list_capture_devices` use that snapshot on
+Linux and query HAL on macOS. Lists contain at most 64 selectable endpoints.
+To select a named endpoint, pass `Id(string.from(info.id))` after the mode
+in `open_device_on`. A missing or wrong-direction ID gives `Unknown(-6)`
+at start. A named stream never falls back to the default.
+
+Live playback uses two channels and capture uses one. Use separate devices
+for independent routes, or `Duplex` with two playback channels and the
+default mono input. Only starting a device with input enables capture.
+A ring holds 64 through 480,000 frames on Linux or 65,536 on macOS. Playback
+can be primed while stopped. Push and pull return frames. Excess input is
+dropped at the tail, playback underruns produce silence, and only the
+returned capture prefix is valid.
+
+Keep a device on one owner task. `device_state(mut dev)`, transfers and
+`device_stats_into(mut dev, mut scratch)` service the PipeWire event queue.
+Use `refresh_device(mut dev)` on HAL route notifications to check for
+removal or changed settings. The 40-byte stats buffer holds little-endian
+u64 playback overruns, playback underruns, capture overruns, capture
+underruns and callback frames. Duplex uses the playback clock. A lost
+registration refuses transfers. Call `reopen_device(mut dev, fresh_ctx)`
+with fresh discovery to retry the same route. Stop failure retains ownership
+for retry. Close consumes the device. Native services quiesce callbacks
+before freeing their per-direction lock-free SPSC rings. No audio callback
+enters Hirsel or retains call-scoped buffers.
+
+For headless use, pass `true` for the final argument to `open_device`.
+The null device accounts for elapsed 256-frame periods on the owner task
+using the monotonic clock. It retains consumed playback for
+`pull_null_consumed`, supplies silent input, and freezes counters at stop.
+
+## Focused checks
 
 ```sh
-DARWIN_SDKROOT=/path/to/MacOSX.sdk ./build.sh --darwin /path/to/darwin-foreign /path/to/scratch
+hirsel test . --all --exact hirsel.ai/miniaudio@1/tests/law_starved_and_flooded_frames_are_counted --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```
 
-Update the rebuilt archive's SHA-256 in `hirsel.hdata`, then run the package gates.
-
-```sh
-hirsel fmt --check .
-hirsel check . --frozen
-hirsel audit . --frozen
-HIRSEL_MAX_JOBS=2 hirsel test . --all --locked --rerun \
-  --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
-hirsel pack . --frozen -o miniaudio.hpkg
-```
-
-The unplug law runs its device checks only on a PipeWire graph with exactly the
-default and test sinks and sources it names, and passes without checking
-anything elsewhere. `scripts/test-unplug.sh` builds that graph on a private
-PipeWire server, waits until both streams are linked to the test devices and to
-neither default, removes the devices under them, and fails if the law ended
-before that. CI runs it on every change.
+The grouped `law_live_output_reopen` needs a Mac with a real output.
+It submits silence and requires the device clock to advance across two
+registrations. It never requests input. On Linux, `scripts/test-unplug.sh`
+starts a dedicated graph with only test endpoints, verifies both links,
+then removes the selected sink and source. Run it only on a host with
+a dedicated writable `/run/pipewire` and no existing server there.
 
 ## HRTF data
 

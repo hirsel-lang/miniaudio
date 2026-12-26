@@ -1,69 +1,105 @@
-//! Low-level foreign function bindings to the miniaudio device backend, a native archive.
-
-pub fn device_create(
+pub fn accept(
     f: Foreign[miniaudio.Audio],
-    mode: u32,
-    channels: u32,
-    ring_frames: u32,
-    use_null_backend: u32,
-    mut err: Bytes,
-) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
+    s: foreign.Ptr[miniaudio.DeviceHandle],
+    epoch: u64,
+    sequence: u64,
+    running: u32,
+) -> i32
 
-pub fn device_create_on(
+pub fn stream_connect(
     f: Foreign[miniaudio.Audio],
-    mode: u32,
-    channels: u32,
-    ring_frames: u32,
-    id: Bytes,
-    mut err: Bytes,
-) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
+    s: foreign.Ptr[miniaudio.DeviceHandle],
+    target_id: u32,
+    flags: u32,
+    param: Bytes,
+) -> i32 waits
 
-pub fn device_state(f: Foreign[miniaudio.Audio], dev: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
-
-pub fn device_destroy(
+pub fn event(
     f: Foreign[miniaudio.Audio],
-    take dev: foreign.Ptr[miniaudio.DeviceHandle],
+    s: foreign.Ptr[miniaudio.DeviceHandle],
+    mut header: List[u64],
+    mut pod: Bytes,
+) -> i32
+
+pub fn stream_new(
+    f: Foreign[miniaudio.Audio],
+    epoch: u64,
+    direction: u32,
+    capacity: u64,
+    props: Bytes,
+    mut status: List[i32],
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits
+
+pub fn pull(
+    f: Foreign[miniaudio.Audio],
+    r: foreign.Ptr[miniaudio.DeviceHandle],
+    mut pcm: Bytes,
+) -> i32
+
+pub fn push(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle], pcm: Bytes) -> i32
+
+pub fn stream_release(
+    f: Foreign[miniaudio.Audio],
+    take r: foreign.Ptr[miniaudio.DeviceHandle],
 ) waits
 
-pub fn device_start(
+pub fn stats(
     f: Foreign[miniaudio.Audio],
-    dev: foreign.Ptr[miniaudio.DeviceHandle],
-) -> i32 waits
-
-pub fn device_stop(
-    f: Foreign[miniaudio.Audio],
-    dev: foreign.Ptr[miniaudio.DeviceHandle],
-) -> i32 waits
-
-pub fn device_push_playback(
-    f: Foreign[miniaudio.Audio],
-    dev: foreign.Ptr[miniaudio.DeviceHandle],
-    pcm: Bytes,
-) -> i32
-
-pub fn device_pull_capture(
-    f: Foreign[miniaudio.Audio],
-    dev: foreign.Ptr[miniaudio.DeviceHandle],
-    mut pcm: Bytes,
-) -> i32
-
-pub fn device_pull_null_consumed(
-    f: Foreign[miniaudio.Audio],
-    dev: foreign.Ptr[miniaudio.DeviceHandle],
-    mut pcm: Bytes,
-) -> i32
-
-pub fn device_stats(
-    f: Foreign[miniaudio.Audio],
-    dev: foreign.Ptr[miniaudio.DeviceHandle],
+    r: foreign.Ptr[miniaudio.DeviceHandle],
     mut out: Bytes,
 ) -> i32
 
-pub fn backend_availability(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+pub fn stop(f: Foreign[miniaudio.Audio], s: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
 
-pub fn enumerate_devices(
+pub fn create_io(
     f: Foreign[miniaudio.Audio],
+    object: u32,
     direction: u32,
-    max_devices: u32,
+    rate: u32,
+    widths: List[u32],
+    capacity: u64,
+    mut status: List[i32],
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits
+
+pub fn destroy_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
+
+pub fn start_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
+
+pub fn stop_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
+
+pub fn property_get(
+    f: Foreign[miniaudio.Audio],
+    object: u32,
+    addr: List[u32],
+    mut size: List[u32],
     mut out: Bytes,
 ) -> i32 waits
+
+pub fn text_get(
+    f: Foreign[miniaudio.Audio],
+    object: u32,
+    addr: List[u32],
+    mut status: List[i32],
+) -> Option[foreign.Ptr[coreaudio.CFText]] waits
+
+pub fn property_size(
+    f: Foreign[miniaudio.Audio],
+    object: u32,
+    addr: List[u32],
+    mut size: List[u32],
+) -> i32 waits
+
+pub fn set_usage(
+    f: Foreign[miniaudio.Audio],
+    r: foreign.Ptr[miniaudio.DeviceHandle],
+    addr: List[u32],
+    usage: Bytes,
+) -> i32 waits
+
+pub fn release_text(f: Foreign[miniaudio.Audio], take text: foreign.Ptr[coreaudio.CFText]) waits
+
+pub fn text_utf8(
+    f: Foreign[miniaudio.Audio],
+    text: foreign.Ptr[coreaudio.CFText],
+    mut out: Bytes,
+) -> u8 waits

@@ -28,7 +28,7 @@ pub fn encode_properties(properties: List[(String, String)]) -> Result[Bytes, Er
     Ok(take encoded)
 }
 
-pkg type StreamCalls[S] {
+pkg type StreamCalls[S]: send {
     connect: fn(mut S, u32, u32, Bytes) -> i32 waits,
     event: fn(mut S, mut List[u64], mut Bytes) -> i32,
     accept: fn(mut S, u64, u64, u32) -> i32,
@@ -38,9 +38,9 @@ pkg type StreamCalls[S] {
     stop: fn(mut S) -> i32 waits,
 }
 
-pkg type Decision: key = Idle | Due | Overtaken
+pkg type Decision: key + send = Idle | Due | Overtaken
 
-pkg type Stream[S] {
+pkg type Stream[S]: send {
     device: Device,
     service: S,
     calls: StreamCalls[S],

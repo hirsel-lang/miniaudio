@@ -17,8 +17,7 @@ pub type Finished: send {
 }
 
 pub fn open_output(
-    f: Foreign[miniaudio.Audio],
-    clock: Clock,
+    ctx: miniaudio.Context,
     target: miniaudio.DeviceTarget,
     use_null: bool,
     take producer: sound.Producer,
@@ -31,7 +30,14 @@ pub fn open_output(
         || !sound.accepts(producer, windows) {
         return Error(BadArg)
     }
-    let dev = miniaudio.open_device_on(f, Playback, target, 2, sound.capacity(producer), use_null)?
+    let dev = miniaudio.open_device_on(
+        ctx,
+        Playback,
+        target,
+        2,
+        sound.capacity(producer),
+        use_null,
+    )?
     let mut stats: Bytes = list.new()
     list.fill(mut stats, 40, 0)
     let mut pcm: Bytes = list.new()
@@ -39,7 +45,7 @@ pub fn open_output(
     Ok(Output(
         dev: take dev,
         producer: take producer,
-        clock: clock,
+        clock: ctx.clock,
         windows: take windows,
         stats: take stats,
         pcm: take pcm,
@@ -49,10 +55,10 @@ pub fn open_output(
 }
 
 fn snapshot(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] {
-    if miniaudio.device_state(out.dev) == miniaudio.Lost {
+    if miniaudio.device_state(mut out.dev) == miniaudio.Lost {
         return Error(InvalidState)
     }
-    let stats = miniaudio.device_stats_into(out.dev, mut out.stats)?
+    let stats = miniaudio.device_stats_into(mut out.dev, mut out.stats)?
     let mut tick = sound.device_clock(out.producer)
     let delta = stats.callback_frames_total - tick.frames
     if delta > 0 {
@@ -105,7 +111,7 @@ fn refill(mut out: Output, limit: u64) -> Result[(), miniaudio.Error] {
 }
 
 pub fn prime(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] waits {
-    if miniaudio.device_state(out.dev) != miniaudio.Stopped {
+    if miniaudio.device_state(mut out.dev) != miniaudio.Stopped {
         return Error(InvalidState)
     }
     let _ = snapshot(mut out)?
@@ -131,7 +137,7 @@ pub fn finish(take out: Output) -> Result[Finished, miniaudio.Error] waits {
         repeats: _,
     ) = take out
     miniaudio.stop_device(mut dev)?
-    let final = miniaudio.device_stats_into(dev, mut stats)?
+    let final = miniaudio.device_stats_into(mut dev, mut stats)?
     Ok(Finished(device: take dev, producer: take producer, stats: final))
 }
 

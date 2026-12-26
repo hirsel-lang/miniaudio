@@ -13,10 +13,10 @@ The HRTF impulse-response tables in `sound/kemar.hirsel` are derived from the MI
 
 ## Host System Audio Interfaces
 
-No third-party audio library source code is vendored in this repository. Native device archives link dynamically against host system libraries:
+No third-party audio library source code is vendored in this repository. The toolchain links the requested system services dynamically.
 
-- **Linux (`x86_64-unknown-linux-gnu`):** `c/pipewire.inc` builds against host PipeWire / SPA headers and dynamically links `libpipewire-0.3` (PipeWire is distributed under the MIT License).
-- **macOS (`aarch64-apple-darwin`):** `c/coreaudio.inc` builds against the macOS SDK and dynamically links the system `CoreAudio` and `AudioToolbox` frameworks.
+- **Linux (`x86_64-unknown-linux-gnu`):** The PipeWire service uses `libpipewire-0.3` (PipeWire is distributed under the MIT License).
+- **macOS (`aarch64-apple-darwin`):** The HAL service uses the system `CoreAudio` and `CoreFoundation` frameworks.
 
 ## SynthMark
 
