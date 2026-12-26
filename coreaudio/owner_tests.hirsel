@@ -92,8 +92,69 @@ fn reject_push(_h: Handle, _pcm: Bytes) -> i32 {
     -1
 }
 
+fn reject_stats(_h: Handle, mut _raw: Bytes) -> i32 {
+    assert(false)
+    -1
+}
+
+fn invalid_snapshots(
+    tx: Sender[Action],
+    rx: Receiver[Action],
+) -> Result[(), coreaudio.Error] waits {
+    let mut buf = zeros(40)
+    for code in [-1i32, -2i32, -3i32, int.I32_MIN, 2i32, int.I32_MAX] {
+        let mut owner = into_owner(coreaudio.open_device_on(Playback, Id("pair"), 2, 3)?)
+        let token = begin(mut owner, tx, 1, b"", false)?
+        for action in [Allocate, Disable, Enable] {
+            expect(rx, action)
+        }
+        let before = coreaudio.registered_stats_into(
+            mut owner,
+            token,
+            mut buf,
+            scoped fn(_h: Handle, mut raw: Bytes) -> i32 {
+                list.fill_slice(mut raw, 0, 40, 0)
+                list.set_word_le(mut raw, 32, 240u64)
+                0
+            },
+        )?
+        assert(before.callback_frames_total == 240)
+        let failed = result.unwrap(
+            bound bytes 0 {
+                coreaudio.registered_stats_into(
+                    mut owner,
+                    token,
+                    mut buf,
+                    scoped fn(_h: Handle, mut raw: Bytes) -> i32 {
+                        if code != -1 {
+                            list.set_word_le(mut raw, 8, 77u64)
+                        }
+                        code
+                    },
+                )
+            },
+        )
+        if code < 0 {
+            assert(failed == Error(BackendError(code)))
+        } else {
+            assert(failed == Error(BadProperty))
+        }
+        assert(buf == zeros(40) && coreaudio.registration_state(owner) == Lost)
+        assert(
+            coreaudio.registered_stats_into(mut owner, token, mut buf, reject_stats)
+                == Error(InvalidState),
+        )
+        assert(result.is_ok(coreaudio.close_registered(take owner, control, release)))
+        for action in [Halt, Destroy, Release] {
+            expect(rx, action)
+        }
+    }
+    Ok(())
+}
+
 fn owner_law() -> Result[(), coreaudio.Error] waits {
     let (take tx, take rx): (Sender[Action], Receiver[Action]) = channel.new(12)
+    invalid_snapshots(tx, rx)?
     let mut primed = zeros(40)
     for i in 0u64 .. 5 {
         list.set_word_le(mut primed, i * 8, float.to_bits32(sample(i + 1)))
@@ -154,30 +215,47 @@ fn owner_law() -> Result[(), coreaudio.Error] waits {
     )?
     assert(accepted == 1)
     let mut buf = zeros(40)
-    for state in [coreaudio.Running, coreaudio.Running, coreaudio.Lost] {
+    assert(
+        coreaudio.registered_stats_into(mut owner, other, mut buf, reject_stats)
+            == Error(InvalidState),
+    )
+    let mut short = zeros(39)
+    assert(
+        coreaudio.registered_stats_into(mut owner, first, mut short, reject_stats) == Error(BadArg),
+    )
+    for status in [0i32, 0i32, 1i32] {
+        let frames = if status == 1 {
+            491u64
+        } else {
+            251u64
+        }
         let tick = result.unwrap(
             bound bytes 0 {
                 coreaudio.registered_stats_into(
                     mut owner,
                     first,
                     mut buf,
-                    scoped fn(
-                        h: Handle,
-                        mut raw: Bytes,
-                    ) -> Result[coreaudio.DeviceState, coreaudio.Error] {
+                    scoped fn(h: Handle, mut raw: Bytes) -> i32 {
                         assert(h.token == first && list.len(raw) == 40)
-                        list.fill_slice(mut raw, 0, 40, 0)
                         list.set_word_le(mut raw, 0, 4u64)
                         list.set_word_le(mut raw, 8, 7u64)
-                        list.set_word_le(mut raw, 32, 11u64)
-                        Ok(state)
+                        list.set_word_le(mut raw, 16, 0u64)
+                        list.set_word_le(mut raw, 24, 0u64)
+                        list.set_word_le(mut raw, 32, frames)
+                        status
                     },
                 )
             },
         )?
         assert(tick.playback_overruns == 6 && list.word_le(buf, 0) == 6u64)
-        assert(tick.playback_underruns == 7 && tick.callback_frames_total == 11)
-        assert(coreaudio.registration_state(owner) == state)
+        assert(tick.playback_underruns == 7 && tick.callback_frames_total == frames)
+        assert(list.word_le(buf, 32) == frames)
+        let expected = if status == 1 {
+            coreaudio.Lost
+        } else {
+            coreaudio.Running
+        }
+        assert(coreaudio.registration_state(owner) == expected)
     }
     assert(coreaudio.push_registered(mut owner, first, primed, reject_push) == Error(InvalidState))
     coreaudio.stop_registered(mut owner, control, release)?
@@ -194,9 +272,9 @@ fn owner_law() -> Result[(), coreaudio.Error] waits {
         mut owner,
         next,
         mut buf,
-        scoped fn(_h: Handle, mut raw: Bytes) -> Result[coreaudio.DeviceState, coreaudio.Error] {
+        scoped fn(_h: Handle, mut raw: Bytes) -> i32 {
             list.fill_slice(mut raw, 0, 40, 0)
-            Ok(Running)
+            0
         },
     )?
     assert(fresh.playback_overruns == 0 && fresh.callback_frames_total == 0)
@@ -236,6 +314,19 @@ fn owner_law() -> Result[(), coreaudio.Error] waits {
         },
     )?
     assert(n == 1 && list.word_le(buf, 0) == 0x3f000000u32)
+    let captured = coreaudio.registered_stats_into(
+        mut mic,
+        other,
+        mut buf,
+        scoped fn(_h: Handle, mut raw: Bytes) -> i32 {
+            list.fill_slice(mut raw, 0, 40, 0)
+            list.set_word_le(mut raw, 16, 5u64)
+            list.set_word_le(mut raw, 24, 9u64)
+            list.set_word_le(mut raw, 32, 8u64)
+            0
+        },
+    )?
+    assert(captured.capture_overruns == 5 && captured.capture_underruns == 9)
     assert(
         coreaudio.refresh_registration(
             mut mic,

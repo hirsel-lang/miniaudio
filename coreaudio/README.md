@@ -47,7 +47,11 @@ callbacks and [the owner API](owner.hirsel) for full signatures.
    The 40-byte snapshot contains five little-endian u64 values in order, playback
    overruns, playback underruns, capture overruns, capture underruns and callback
    frames at 48 kHz. Pre-start overruns are added once to each fresh snapshot.
-   The adapter returns `Running` or `Lost` separately from the counters.
+   Pass the raw `i32` return of `CoreAudio.pcm.stats` to `registered_stats_into`.
+   Status 0 keeps the registration running. Status 1 returns the final valid
+   snapshot and latches `Lost`. Negative statuses clear the buffer and return
+   `BackendError(status)` (−1 disconnected, −2 invalid registration, −3 bad span).
+   Unexpected positive statuses clear the buffer and return `BadProperty`.
 5. Call `refresh_registration` on route changes. On loss, transfers stop. Call
    `stop_registered` before priming and starting again. `close_registered`
    consumes the owner on success. A failed stop or destroy retains the registration
@@ -69,13 +73,13 @@ before freeing storage, including on partial setup, cancellation and run end.
 - `Setup` carries device, direction (capture 0, playback 1), rate, stream widths
   and capacity. The owner checks the registration identity and the nonzero
   generation in the 12 + 4 × N byte stream-usage record. The first eight bytes
-  contain the generation, followed by N and N zero flags. Only the native
-  provider projects the checked handle into aligned scratch for HAL.
+  contain the generation, followed by N and N zero flags. `create_io` takes no
+  token operand. For `set_usage` the provider gets the native IOProc ID solely
+  from the typed registration and overwrites the first eight bytes in aligned
+  native scratch before calling HAL.
 - The generated native entry owns preallocated memory and a bounded ring per
   registration. The [virtual PCM reference](pcm.hirsel) defines buffer validation,
   Float32 conversion, mono averaging, first-pair stereo, silence and accounting.
   It accepts 1–64 channels, periods through 16,384 frames and integral 8–192 kHz
   rates. Equal rates bypass conversion. Other rates use linear interpolation
   with a one-source-frame playback delay and no anti-alias filter.
-- The binding still needs a defined return convention for the loss bit from
-  `CoreAudio.pcm.stats`. All 40 bytes are occupied by counters.

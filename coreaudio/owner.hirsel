@@ -320,7 +320,7 @@ pub fn registered_stats_into[R](
     mut owner: Owner[R],
     token: RegistrationToken,
     mut buf: Bytes,
-    stats: scoped fn(R, mut Bytes) -> Result[DeviceState, Error],
+    stats: scoped fn(R, mut Bytes) -> i32,
 ) -> Result[DeviceStats, Error] {
     if !live(owner, token) {
         return Error(InvalidState)
@@ -331,22 +331,21 @@ pub fn registered_stats_into[R](
     let Some(r) = owner.registration else {
         return Error(InvalidState)
     }
-    match stats(r, mut buf) {
-        Ok(Running) => {},
-        Ok(Lost) => invalidate(mut owner.device),
-        Ok(Stopped) => {
-            invalidate(mut owner.device)
-            return Error(InvalidState)
-        },
-        Error(e) => {
-            invalidate(mut owner.device)
-            return Error(e)
-        },
-    }
+    let status = stats(r, mut buf)
     let prior = owner.device.session.stats.playback_overruns
-    if list.len(buf) != 40 || list.word_le(buf, 0) > int.U64_MAX - prior {
+    if status < 0
+        || status > 1
+        || list.len(buf) != 40
+        || list.word_le(buf, 0) > int.U64_MAX - prior {
         invalidate(mut owner.device)
+        list.fill_slice(mut buf, 0, list.len(buf), 0)
+        if status < 0 {
+            return Error(BackendError(status))
+        }
         return Error(BadProperty)
+    }
+    if status == 1 {
+        invalidate(mut owner.device)
     }
     let s = DeviceStats(
         playback_overruns: list.word_le(buf, 0) + prior,
