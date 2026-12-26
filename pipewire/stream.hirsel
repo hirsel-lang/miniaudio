@@ -38,14 +38,16 @@ pkg type StreamCalls[S] {
     stop: fn(mut S) -> i32 waits,
 }
 
+pkg type Decision: key = Idle | Due | Overtaken
+
 pkg type Stream[S] {
     device: Device,
     service: S,
     calls: StreamCalls[S],
     header: List[u64],
     sequence: Option[u64],
-    retained: Option[(u64, u64, u64)],
-    pending: bool,
+    retained: Option[(u64, u64, u64, u64, u64)],
+    decision: Decision,
 }
 
 pkg type Drain: key = Empty | More | NeedPod(u64)
@@ -100,12 +102,12 @@ pkg fn open_stream[G, S](
         header: list.filled(5, 0u64),
         sequence: None,
         retained: None,
-        pending: false,
+        decision: Idle,
     ))
 }
 
 pkg fn owner_state[S](s: Stream[S]) -> DeviceState noalloc {
-    if (s.pending || option.is_some(s.retained)) && s.device.state == Running {
+    if (s.decision != Idle || option.is_some(s.retained)) && s.device.state == Running {
         Connecting
     } else {
         s.device.state
@@ -151,7 +153,10 @@ pkg fn drain_events[S](mut s: Stream[S], mut pod: Bytes, budget: u64) -> Result[
             if option.is_some(s.retained) {
                 return Error(lose(mut s.device, EventLoss))
             }
-            if s.pending {
+            if s.decision == Overtaken {
+                return Ok(More)
+            }
+            if s.decision == Due {
                 let latest = option.unwrap(s.sequence)
                 let running: u32 = if s.device.state == Running {
                     1
@@ -159,41 +164,51 @@ pkg fn drain_events[S](mut s: Stream[S], mut pod: Bytes, budget: u64) -> Result[
                     0
                 }
                 let code = s.calls.accept(mut s.service, epoch, latest, running)
+                if code == 2 {
+                    s.decision = Overtaken
+                    continue
+                }
                 if code != 0 {
                     return Error(lose(mut s.device, status(code)))
                 }
-                s.pending = false
+                s.decision = Idle
             }
             return Ok(Empty)
+        }
+        if rc != 1 && rc != -3 {
+            return Error(lose(mut s.device, status(rc)))
         }
         let event_epoch = s.header[0]
         let sequence = s.header[1]
         let tag = s.header[2]
-        if let Some((saved_epoch, saved_seq, size)) = s.retained {
-            if event_epoch != saved_epoch || sequence != saved_seq || n != size || tag != 2 {
+        let identity = (event_epoch, sequence, tag, s.header[3], n)
+        if let Some(saved) = s.retained {
+            if identity != saved {
                 return Error(lose(mut s.device, EventLoss))
             }
         }
-        if rc <= 1 && n > list.len(pod) && tag == 2 && n <= 0xffffffff + 8u64 {
-            s.retained = Some((event_epoch, sequence, n))
+        if event_epoch == epoch {
+            if let Some(previous) = s.sequence {
+                if sequence <= previous || sequence - previous != 1 {
+                    return Error(lose(mut s.device, EventLoss))
+                }
+            }
+        }
+        if rc == -3 {
+            if tag != 2 || n <= list.len(pod) || n < 8 || n > 0xffffffff + 8u64 {
+                return Error(lose(mut s.device, Protocol))
+            }
+            s.retained = Some(identity)
             return Ok(NeedPod(n))
         }
-        if rc != 1 || n > list.len(pod) {
-            return Error(lose(mut s.device, status(rc)))
+        if n > list.len(pod) {
+            return Error(lose(mut s.device, Protocol))
         }
         s.retained = None
         if event_epoch != epoch {
             continue
         }
-        if let Some(previous) = s.sequence {
-            if sequence <= previous {
-                continue
-            }
-            if sequence - previous != 1 {
-                return Error(lose(mut s.device, EventLoss))
-            }
-        }
-        s.pending = true
+        s.decision = Due
         s.sequence = Some(sequence)
         if let Error(
             take reason,
@@ -239,15 +254,19 @@ pkg fn owner_pull[S](mut s: Stream[S], mut pcm: Bytes) -> Result[u64, Error] {
 
 /// The stopped-device counters are a fixed baseline. The service accounts for every later short transfer.
 pkg fn owner_stats[S](mut s: Stream[S], mut out: Bytes) -> Result[DeviceStats, Error] {
-    if !current(s.device, s.device.epoch) {
+    if s.device.state == Stopped {
         return Error(InvalidState)
     }
     if list.len(out) != 40 {
         return Error(BadArg)
     }
     let code = s.calls.stats(mut s.service, mut out)
-    if code != 0 {
+    if code != 0 && code != 1 {
+        list.fill_slice(mut out, 0, 40, 0)
         return Error(lose(mut s.device, status(code)))
+    }
+    if code == 1 {
+        clear_stream(mut s.device, Lost)
     }
     let base = s.device.stats
     let stats = DeviceStats(
@@ -273,7 +292,7 @@ pkg fn stop_stream[S](mut s: Stream[S]) -> Result[(), Error] waits {
         return Error(lose(mut s.device, status(code)))
     }
     stop_device(mut s.device)
-    s.pending = false
+    s.decision = Idle
     s.retained = None
     Ok(())
 }

@@ -15,6 +15,11 @@ type Trace {
     next: u64,
     latest: u64,
     decisions: List[(u64, u64, u32)],
+    attempts: u64,
+    overtakes: u64,
+    ack_error: i32,
+    short_status: i32,
+    stats_status: i32,
     primed: Bytes,
     writes: u64,
     reads: u64,
@@ -64,6 +69,11 @@ fn trace(
         next: 0,
         latest: 0,
         decisions: [],
+        attempts: 0,
+        overtakes: 0,
+        ack_error: 0,
+        short_status: -3,
+        stats_status: 0,
         primed: list.new(),
         writes: 0,
         reads: 0,
@@ -94,7 +104,7 @@ fn event(mut t: Trace, mut header: List[u64], mut pod: Bytes) -> i32 {
     header[3] = record.value
     header[4] = list.len(record.pod)
     if list.len(pod) < header[4] {
-        return -1
+        return t.short_status
     }
     list.copy_from_slice(mut pod, 0, record.pod)
     t.next += 1
@@ -103,8 +113,24 @@ fn event(mut t: Trace, mut header: List[u64], mut pod: Bytes) -> i32 {
 
 fn accept(mut t: Trace, epoch: u64, seq: u64, running: u32) -> i32 {
     assert(t.connected && t.next == list.len(t.queue))
-    if epoch != t.epoch || seq != t.latest {
-        return -1
+    t.attempts += 1
+    if epoch != t.epoch {
+        return -2
+    }
+    if t.ack_error != 0 {
+        return t.ack_error
+    }
+    if t.overtakes != 0 {
+        t.overtakes -= 1
+        let state: u64 = if running == 1 {
+            2
+        } else {
+            3
+        }
+        append(mut t, epoch, seq + 1, 1, state, b"")
+    }
+    if seq != t.latest {
+        return 2
     }
     list.push(mut t.decisions, (epoch, seq, running))
     0
@@ -140,10 +166,19 @@ fn stats(mut t: Trace, mut output: Bytes) -> i32 {
     if t.fault != 0 {
         return t.fault
     }
-    for i in 0u64 .. 5 {
-        list.set_word_le(mut output, 8 * i, 0x100000001u64 + 13 * i)
+    if t.stats_status < 0 {
+        list.fill_slice(mut output, 0, 40, 0xff)
+        return t.stats_status
     }
-    0
+    for i in 0u64 .. 5 {
+        let n = if t.next == 0 {
+            0u64
+        } else {
+            0x100000001u64 + 13 * i
+        }
+        list.set_word_le(mut output, 8 * i, n)
+    }
+    t.stats_status
 }
 
 fn stop(mut t: Trace) -> i32 waits {
@@ -238,6 +273,10 @@ fn handover() -> Result[(), pipewire.Error] waits {
     assert(pipewire.push_playback(mut d, pcm)? == 3)
     let mut s = pipewire.open_stream(0i32, take d, endpoints(), trace, calls())?
     assert(s.service.writes == 1 && s.service.primed == b"abcdefghABCDEFGHijklmnop")
+    let mut initial = list.filled(40, 0xffu8)
+    let fresh = pipewire.owner_stats(mut s, mut initial)?
+    assert(fresh.playback_overruns == 1 && fresh.callback_frames_total == 0)
+    assert(pipewire.owner_state(s) == Connecting)
     let mut golden = b"\x07\0\0\0\x0a\0\0\0media.type\x05\0\0\0Audio"
     list.append(mut golden, b"\x0e\0\0\0media.category\x08\0\0\0Playback")
     list.append(mut golden, b"\x0a\0\0\0media.role\x04\0\0\0Game")
@@ -263,8 +302,8 @@ fn handover() -> Result[(), pipewire.Error] waits {
     assert(pipewire.drain_events(mut s, mut span, 8)? == Empty)
     assert(s.service.decisions == [(1u64, 2u64, 1u32)])
     assert(pipewire.owner_state(s) == Running)
-    append(mut s.service, 1, 1, 1, 0, b"")
-    append(mut s.service, 1, 2, 2, 0, b"")
+    append(mut s.service, 0, 1, 1, 0, b"")
+    append(mut s.service, 0, 2, 2, 0, b"")
     assert(pipewire.drain_events(mut s, mut span, 8)? == Empty)
     assert(pipewire.owner_state(s) == Running && list.len(s.service.decisions) == 1)
     assert(result.is_err(pipewire.owner_push(mut s, b"bad")))
@@ -334,7 +373,7 @@ fn failures() -> Result[(), pipewire.Error] waits {
             },
             6 => {
                 append(mut s.service, 1, 3, 1, 3, b"")
-                s.service.latest = 4
+                s.service.ack_error = -2
             },
             7 => {
                 append(mut s.service, 1, 3, 2, 0, negotiated(false))
@@ -355,9 +394,170 @@ fn failures() -> Result[(), pipewire.Error] waits {
     Ok(())
 }
 
+fn ack_races() -> Result[(), pipewire.Error] waits {
+    let mut span = list.filled(168, 0u8)
+    for races in 0u64 .. 9 {
+        let total = 3 + races * 2
+        for budget in 0u64 .. total + 1 {
+            let mut s = opened(Playback)?
+            append(mut s.service, 1, 70, 2, 0, negotiated(true))
+            append(mut s.service, 1, 71, 1, 3, b"")
+            s.service.overtakes = races
+            let outcome = pipewire.drain_events(mut s, mut span, budget)?
+            if budget < total {
+                assert(outcome == More && pipewire.owner_state(s) == Connecting)
+                assert(list.is_empty(s.service.decisions))
+                assert(pipewire.drain_events(mut s, mut span, total - budget)? == Empty)
+            } else {
+                assert(outcome == Empty)
+            }
+            let enabled = races % 2 == 0
+            let flag = if enabled {
+                1u32
+            } else {
+                0u32
+            }
+            assert((pipewire.owner_state(s) == Running) == enabled)
+            assert(s.service.attempts == races + 1)
+            assert(s.service.decisions == [(1u64, 71 + races, flag)])
+            pipewire.stop_stream(mut s)?
+        }
+    }
+    let mut s = opened(Capture)?
+    append(mut s.service, 1, 0, 1, 3, b"")
+    append(mut s.service, 1, 1, 2, 0, negotiated(false))
+    s.service.latest = 2
+    for _ in 0u64 .. 2 {
+        assert(pipewire.drain_events(mut s, mut span, 12)? == More)
+        assert(pipewire.owner_state(s) == Connecting && s.service.attempts == 1)
+    }
+    append(mut s.service, 1, 2, 2, 0, b"")
+    assert(pipewire.drain_events(mut s, mut span, 3)? == Empty)
+    assert(s.service.decisions == [(1u64, 2u64, 0u32)])
+    pipewire.stop_stream(mut s)?
+    Ok(())
+}
+
+fn lost_snapshots() -> Result[(), pipewire.Error] waits {
+    let mut span = list.filled(168, 0u8)
+    let mut buf = list.filled(40, 0x55u8)
+    for rc in [1i32, -1i32, -2i32, -3i32, 2i32] {
+        let mut d = pipewire.open_device_on(Playback, SystemDefault, 3)?
+        assert(pipewire.push_playback(mut d, list.filled(40, 0u8))? == 3)
+        let mut s = pipewire.open_stream(0i32, take d, endpoints(), trace, calls())?
+        append(mut s.service, 1, 1, 1, 3, b"")
+        append(mut s.service, 1, 2, 2, 0, negotiated(true))
+        assert(pipewire.drain_events(mut s, mut span, 4)? == Empty)
+        assert(pipewire.owner_state(s) == Running)
+        s.service.stats_status = rc
+        if rc == 1 {
+            for _ in 0u64 .. 2 {
+                let final = pipewire.owner_stats(mut s, mut buf)?
+                assert(
+                    final.playback_overruns == 4294967299 && final.playback_underruns == 4294967310,
+                )
+                assert(
+                    final.capture_overruns == 4294967323 && final.capture_underruns == 4294967336,
+                )
+                assert(final.callback_frames_total == 4294967349)
+                let expected: List[
+                    u64,
+                ] = [4294967299, 4294967310, 4294967323, 4294967336, 4294967349]
+                for i in 0u64 .. 5 {
+                    assert((list.word_le(buf, i * 8) : u64) == expected[i])
+                }
+                assert(pipewire.owner_state(s) == Lost)
+            }
+        } else {
+            match pipewire.owner_stats(mut s, mut buf) {
+                Error(ServiceError(code)) => assert(code == rc && rc < 0),
+                Error(Protocol) => assert(rc == 2),
+                _ => fail("invalid stats were published"),
+            }
+            assert(buf == list.filled(40, 0u8))
+        }
+        assert(pipewire.owner_state(s) == Lost)
+        assert(result.is_err(pipewire.owner_push(mut s, b"")) && s.service.writes == 1)
+        pipewire.stop_stream(mut s)?
+        assert(result.is_err(pipewire.owner_stats(mut s, mut buf)))
+    }
+    Ok(())
+}
+
+fn retained_events() -> Result[(), pipewire.Error] waits {
+    let mut span = list.filled(180, 0u8)
+    let mut short = list.filled(16, 0xabu8)
+    for field in 0u64 .. 7 {
+        let mut s = opened(Capture)?
+        append(mut s.service, 1, 7, 1, 3, b"")
+        append(mut s.service, 1, 8, 2, 0, negotiated(false))
+        for _ in 0u64 .. 2 {
+            assert(pipewire.drain_events(mut s, mut short, 4)? == NeedPod(168))
+            assert(short == list.filled(16, 0xabu8))
+            assert(s.service.next == 1 && s.service.attempts == 0)
+        }
+        match field {
+            0 => {
+                s.service.queue[1].epoch = 2
+            },
+            1 => {
+                s.service.queue[1].seq = 9
+            },
+            2 => {
+                s.service.queue[1].tag = 1
+            },
+            3 => {
+                s.service.queue[1].value = 1
+            },
+            4 => {
+                list.push(mut s.service.queue[1].pod, 0)
+            },
+            5 => {
+                s.service.fault = -4
+            },
+            _ => {},
+        }
+        let result = pipewire.drain_events(mut s, mut span, 3)
+        match result {
+            Error(EventLoss) => assert(field < 5),
+            Error(ServiceError(-4)) => assert(field == 5),
+            Ok(Empty) => assert(field == 6),
+            _ => fail("wrong retained event result"),
+        }
+        assert((pipewire.owner_state(s) == Running) == (field == 6))
+        if field != 6 {
+            assert(pipewire.owner_state(s) == Lost && s.service.attempts == 0)
+        }
+        s.service.fault = 0
+        pipewire.stop_stream(mut s)?
+    }
+    for code in [-4i32, -2i32, -1i32, 1i32] {
+        let mut s = opened(Capture)?
+        append(mut s.service, 1, 7, 2, 0, negotiated(false))
+        s.service.short_status = code
+        assert(result.is_err(pipewire.drain_events(mut s, mut short, 4)))
+        assert(pipewire.owner_state(s) == Lost)
+        pipewire.stop_stream(mut s)?
+    }
+    for (first, second) in [(7u64, 7u64), (7u64, 6u64), (int.U64_MAX, 0u64)] {
+        let mut s = opened(Capture)?
+        append(mut s.service, 1, first, 1, 3, b"")
+        append(mut s.service, 1, second, 2, 0, negotiated(false))
+        let Error(EventLoss) = pipewire.drain_events(mut s, mut span, 4) else {
+            fail("nonconsecutive sequence accepted")
+        }
+        assert(pipewire.owner_state(s) == Lost && s.service.attempts == 0)
+        pipewire.stop_stream(mut s)?
+    }
+    Ok(())
+}
+
 @test
 fn stream_owner() -> Result[(), pipewire.Error] waits {
     ordering()?
     handover()?
+    ack_races()?
+    lost_snapshots()?
+    retained_events()?
     failures()
 }
