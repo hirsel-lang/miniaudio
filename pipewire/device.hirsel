@@ -1,4 +1,4 @@
-//! F32LE PCM. One owner serializes application calls and PipeWire process events per device.
+//! F32LE PCM. Owner-side device state and a virtual reference for native PCM processing.
 
 pub const SAMPLE_RATE: u64 = 48000
 
@@ -14,6 +14,8 @@ pub type Error: send =
     | MissingDevice
     | Disconnected
     | SocketError(NetError)
+    | ServiceError(i32)
+    | EventLoss
     | BackendError
     | Protocol
     | BadFormat
@@ -125,7 +127,7 @@ fn endpoints(devices: Inventory, mode: DeviceMode) -> View[DeviceList] in device
     }
 }
 
-/// Begin a connection. Only negotiated, streaming callbacks move the device clock.
+/// Prepare the connection arguments. Starting a native stream also requires the service.
 pub fn start_device(mut d: Device, devices: Inventory) -> Result[Connection, Error] {
     if d.state != Stopped {
         return Error(InvalidState)
@@ -324,8 +326,7 @@ pub fn pull_capture(mut d: Device, mut pcm: Bytes) -> Result[u64, Error] noalloc
     Ok(n / 4)
 }
 
-/// One mapped spa_data plane, exactly maxsize bytes, and its 16-byte spa_chunk.
-/// Return value sets pw_buffer.size in frames. Requeue the buffer on every path.
+/// Virtual playback reference only. Simulate a mapped plane and a 16-byte spa_chunk.
 pub fn process_playback(
     mut d: Device,
     epoch: u64,
@@ -359,7 +360,7 @@ pub fn process_playback(
     Ok(frames)
 }
 
-/// Accept whole mono frames from a possibly wrapped SPA chunk. EMPTY is silence.
+/// Virtual capture reference only. Consume a possibly wrapped SPA chunk. EMPTY is silence.
 /// CORRUPTED consumes clock time and counts as lost without exposing stale bytes.
 pub fn process_capture(
     mut d: Device,
