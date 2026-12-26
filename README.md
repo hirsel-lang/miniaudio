@@ -17,15 +17,18 @@ Foreign grant. Their virtual protocols and injected owner tests need no
 native registration.
 
 Use dependency authority `[Clock, Foreign, Net]` and grant `Clock` and
-`Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio`. Linux discovery also needs
+`Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio`. Linux discovery also needs a
+caller-selected Unix root and socket, for example
 `--grant "Net=UnixRoot pw $XDG_RUNTIME_DIR;UnixConnect pw pipewire-0"`.
 The socket must address the same server as the host PipeWire service.
-Use `miniaudio.discover(audio, clock, net)?` on Linux. For macOS or timed
+Use `miniaudio.discover(audio, clock, net, "pw", "pipewire-0")?` on Linux. For macOS or timed
 null I/O use `miniaudio.Context(audio: audio, clock: clock, registry: None)`.
-No socket is opened by the null path.
+If the selected socket is absent, discovery returns a context with no host
+audio and the null path remains usable. Denied access, malformed registry data
+and backend failures still return `Error`.
 
 ```hirsel
-let ctx = miniaudio.discover(audio, clock, net)?
+let ctx = miniaudio.discover(audio, clock, net, "pw", "pipewire-0")?
 let endpoints = miniaudio.list_playback_devices(ctx, 64)?
 let mut out = miniaudio.open_device(ctx, Playback, 2, 8192, false)?
 let primed = miniaudio.push_playback(mut out, first_block)?

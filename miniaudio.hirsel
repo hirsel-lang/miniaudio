@@ -244,12 +244,30 @@ fn hal_error(take e: coreaudio.Error) -> Error {
     }
 }
 
-pub fn discover(audio: Foreign[Audio], clock: Clock, net: Net) -> Result[Context, Error] waits {
+/// Discover host audio from a caller-selected PipeWire root and socket.
+///
+/// `None` in the Linux registry means that no host audio daemon was present.
+/// The function still returns a usable context for the null backend. A denied
+/// capability, malformed registry response or native backend failure is
+/// returned as `Error`.
+pub fn discover(
+    audio: Foreign[Audio],
+    clock: Clock,
+    net: Net,
+    pipewire_root: String,
+    pipewire_socket: String,
+) -> Result[Context, Error] waits {
     let registry: Option[pipewire.Inventory] = if target.os == (Linux : target.Os) {
-        Some(
-            pipewire.inventory(net, "pw", "pipewire-0", At(clock, host.mono_ns(clock) + 3000000000))
-                ?=> pw_error,
-        )
+        match pipewire.inventory_if_present(
+            net,
+            pipewire_root,
+            pipewire_socket,
+            At(clock, host.mono_ns(clock) + 3000000000),
+        ) {
+            Ok(Some(take nodes)) => Some(take nodes),
+            Ok(None) => None,
+            Error(e) => return Error(pw_error(e)),
+        }
     } else {
         None
     }

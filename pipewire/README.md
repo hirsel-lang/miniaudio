@@ -4,11 +4,11 @@
 
 ## List and select devices
 
-Use Git directory `pipewire` and authority `[Net, Foreign]` for live I/O. Grant the application `Clock`, `--grant "Net=UnixRoot pw $XDG_RUNTIME_DIR;UnixConnect pw pipewire-0"` and `--grant Foreign=hirsel.ai/pipewire@1/pipewire/StreamService`. Discovery alone needs only Net authority in the dependency. The registry and the native service must connect to the same daemon.
+Use Git directory `pipewire` and authority `[Net, Foreign]` for live I/O. Grant the application `Clock`, `--grant "Net=UnixRoot pw $XDG_RUNTIME_DIR;UnixConnect pw pipewire-0"` and `--grant Foreign=hirsel.ai/pipewire@1/pipewire/StreamService`. Discovery alone needs only Net authority in the dependency. Pass the root label and socket basename to `inventory` or `inventory_if_present`; the registry and native service must connect to the same daemon.
 
 ```hirsel
 let until = At(clock, host.mono_ns(clock) + 3000000000)
-let devices = pipewire.inventory(n, "pw", "pipewire-0", until)?
+let devices = pipewire.inventory_if_present(n, "pw", "pipewire-0", until)?
 let mut out = pipewire.open_device_on(Playback, SystemDefault, 8192)?
 let primed = pipewire.push_playback(mut out, first_block)?
 let mut live = pipewire.open_live(service, take out, devices)?

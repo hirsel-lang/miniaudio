@@ -355,3 +355,22 @@ pub fn inventory(
     ) = take r
     Ok(Inventory(playback: devices(take sinks, sink), capture: devices(take sources, source)))
 }
+
+/// Query a relocatable PipeWire socket, treating an absent daemon as an empty
+/// host rather than a backend failure. Permission and protocol failures remain
+/// errors so callers can distinguish no host audio from a broken backend.
+pub fn inventory_if_present(
+    n: Net,
+    root: String,
+    path: String,
+    until: Until,
+) -> Result[Option[Inventory], Error] waits {
+    match inventory(n, root, path, until) {
+        Ok(take nodes) => Ok(Some(take nodes)),
+        Error(SocketError(Denied)) => Error(SocketError(Denied)),
+        Error(SocketError(_)) => Ok(None),
+        Error(MissingDevice) => Ok(None),
+        Error(Disconnected) => Ok(None),
+        Error(e) => Error(e),
+    }
+}

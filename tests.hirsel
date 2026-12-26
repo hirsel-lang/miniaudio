@@ -277,6 +277,37 @@ fn law_headless_enumeration_repeated_and_null_safe(
     Ok(())
 }
 
+/// Discovery is relocatable and headless-safe. Two independent root labels
+/// with absent sockets both produce a usable no-host context, while the null
+/// device still completes its lifecycle. This catches regressions that restore
+/// a process-start UnixRoot assumption or turn an absent daemon into a fatal
+/// startup error.
+/// Catches: hardcoded PipeWire roots, fatal absent-daemon handling, or a null
+/// backend that cannot start after a failed host discovery.
+@test
+fn law_discovery_absent_daemons_in_two_roots_is_null(
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
+    n: Net,
+) -> Result[(), miniaudio.Error] waits {
+    let first = miniaudio.discover(audio, c, n, "runtime-a", "missing-a")?
+    let second = miniaudio.discover(audio, c, n, "runtime-b", "missing-b")?
+    match miniaudio.discover(audio, c, n, "ungranted", "missing") {
+        Error(BackendError) => (),
+        _ => assert(false),
+    }
+    for ctx in [first, second] {
+        let availability = miniaudio.backend_availability(ctx)?
+        assert(!availability.host_available)
+        assert(availability.active_backend == Null)
+        let mut dev = miniaudio.open_device(ctx, Playback, 2, 256, true)?
+        miniaudio.start_device(mut dev)?
+        miniaudio.stop_device(mut dev)?
+        miniaudio.close_device(take dev)
+    }
+    Ok(())
+}
+
 /// Null backend direct lifecycle: opening, starting, pushing to, and
 /// stopping a null-backend device succeeds cleanly across Playback, Capture,
 /// and Duplex modes without requiring host audio hardware or daemon config.
@@ -445,7 +476,7 @@ fn law_virtual_named_unplug(
     c: Clock,
     n: Net,
 ) -> Result[(), miniaudio.Error] waits {
-    let f = miniaudio.discover(audio, c, n)?
+    let f = miniaudio.discover(audio, c, n, "pw", "pipewire-0")?
     let outs = miniaudio.list_playback_devices(f, 2)?
     let ins = miniaudio.list_capture_devices(f, 2)?
     assert(virtual_pair(outs, "hma-test-sink", "hma-default-sink"))
@@ -491,7 +522,7 @@ fn law_virtual_named_unplug(
     miniaudio.stop_device(mut inp)?
     assert(miniaudio.device_state(mut inp) == Stopped)
     assert(miniaudio.pull_capture(mut inp, mut pcm)? == 0)
-    match miniaudio.reopen_device(mut inp, miniaudio.discover(audio, c, n)?) {
+    match miniaudio.reopen_device(mut inp, miniaudio.discover(audio, c, n, "pw", "pipewire-0")?) {
         Error(Unknown(-6)) => {},
         _ => assert(false),
     }

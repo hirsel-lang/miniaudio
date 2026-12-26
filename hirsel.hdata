@@ -31,63 +31,83 @@ pkg_v1.Workspace(
             root_limit: Some(134217728),
             grants: [Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio")],
             runs: [
-                ("hirsel.ai/miniaudio@1/tests/law_live_output_reopen", TestRun(
-                    group: Some("coreaudio"),
-                    grant_change: None,
-                )),
-                ("hirsel.ai/miniaudio@1/tests/law_virtual_named_unplug", TestRun(
-                    group: Some("pipewire"),
-                    grant_change: Some(ReplaceNonDir([
-                        Clock,
-                        Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
-                        Net(UnixRoot(label: "pw", path: "/run/pipewire")),
-                        Net(UnixConnect(label: "pw", path: "pipewire-0")),
-                    ])),
-                )),
+                (
+                    "hirsel.ai/miniaudio@1/tests/law_live_output_reopen",
+                    TestRun(group: Some("coreaudio"), grant_change: None),
+                ),
+                (
+                    "hirsel.ai/miniaudio@1/tests/law_virtual_named_unplug",
+                    TestRun(
+                        group: Some("pipewire"),
+                        grant_change: Some(ReplaceNonDir([
+                            Clock,
+                            Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
+                            Net(UnixRoot(label: "pw", path: "/run/pipewire")),
+                            Net(UnixConnect(label: "pw", path: "pipewire-0")),
+                        ])),
+                    ),
+                ),
+                (
+                    "hirsel.ai/miniaudio@1/tests/law_discovery_absent_daemons_in_two_roots_is_null",
+                    TestRun(
+                        group: Some("headless_discovery"),
+                        grant_change: Some(ReplaceNonDir([
+                            Clock,
+                            Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
+                            Net(UnixRoot(label: "runtime-a", path: ".")),
+                            Net(UnixConnect(label: "runtime-a", path: "missing-a")),
+                            Net(UnixRoot(label: "runtime-b", path: ".")),
+                            Net(UnixConnect(label: "runtime-b", path: "missing-b")),
+                        ])),
+                    ),
+                ),
             ],
         )),
         foreign: Some([
-            ("service", System(
-                symbols: "hma_",
-                thread: Some(Any),
-                targets: [
-                    SystemTarget(
-                        target: "x86_64-unknown-linux-gnu",
-                        system: ["pipewire-0.3"],
-                        bindings: [
-                            ("accept", "pipewire-0.3.pcm.accept"),
-                            ("stream_connect", "pipewire-0.3.pcm.connect"),
-                            ("event", "pipewire-0.3.pcm.event"),
-                            ("stream_new", "pipewire-0.3.pcm.open"),
-                            ("pull", "pipewire-0.3.pcm.pull"),
-                            ("push", "pipewire-0.3.pcm.push"),
-                            ("stream_release", "pipewire-0.3.pcm.release"),
-                            ("stats", "pipewire-0.3.pcm.stats"),
-                            ("stop", "pipewire-0.3.pcm.stop"),
-                        ],
-                    ),
-                    SystemTarget(
-                        target: "aarch64-apple-darwin",
-                        system: ["CoreAudio", "CoreFoundation"],
-                        bindings: [
-                            ("create_io", "CoreAudio.AudioDeviceCreateIOProcID"),
-                            ("destroy_io", "CoreAudio.AudioDeviceDestroyIOProcID"),
-                            ("start_io", "CoreAudio.AudioDeviceStart"),
-                            ("stop_io", "CoreAudio.AudioDeviceStop"),
-                            ("property_get", "CoreAudio.AudioObjectGetPropertyData"),
-                            ("text_get", "CoreAudio.AudioObjectGetPropertyData.text"),
-                            ("property_size", "CoreAudio.AudioObjectGetPropertyDataSize"),
-                            ("set_usage", "CoreAudio.AudioObjectSetPropertyData.usage"),
-                            ("pull", "CoreAudio.pcm.pull"),
-                            ("push", "CoreAudio.pcm.push"),
-                            ("stream_release", "CoreAudio.pcm.release"),
-                            ("stats", "CoreAudio.pcm.stats"),
-                            ("release_text", "CoreFoundation.CFRelease"),
-                            ("text_utf8", "CoreFoundation.CFStringGetCString.utf8"),
-                        ],
-                    ),
-                ],
-            )),
+            (
+                "service",
+                System(
+                    symbols: "hma_",
+                    thread: Some(Any),
+                    targets: [
+                        SystemTarget(
+                            target: "x86_64-unknown-linux-gnu",
+                            system: ["pipewire-0.3"],
+                            bindings: [
+                                ("accept", "pipewire-0.3.pcm.accept"),
+                                ("stream_connect", "pipewire-0.3.pcm.connect"),
+                                ("event", "pipewire-0.3.pcm.event"),
+                                ("stream_new", "pipewire-0.3.pcm.open"),
+                                ("pull", "pipewire-0.3.pcm.pull"),
+                                ("push", "pipewire-0.3.pcm.push"),
+                                ("stream_release", "pipewire-0.3.pcm.release"),
+                                ("stats", "pipewire-0.3.pcm.stats"),
+                                ("stop", "pipewire-0.3.pcm.stop"),
+                            ],
+                        ),
+                        SystemTarget(
+                            target: "aarch64-apple-darwin",
+                            system: ["CoreAudio", "CoreFoundation"],
+                            bindings: [
+                                ("create_io", "CoreAudio.AudioDeviceCreateIOProcID"),
+                                ("destroy_io", "CoreAudio.AudioDeviceDestroyIOProcID"),
+                                ("start_io", "CoreAudio.AudioDeviceStart"),
+                                ("stop_io", "CoreAudio.AudioDeviceStop"),
+                                ("property_get", "CoreAudio.AudioObjectGetPropertyData"),
+                                ("text_get", "CoreAudio.AudioObjectGetPropertyData.text"),
+                                ("property_size", "CoreAudio.AudioObjectGetPropertyDataSize"),
+                                ("set_usage", "CoreAudio.AudioObjectSetPropertyData.usage"),
+                                ("pull", "CoreAudio.pcm.pull"),
+                                ("push", "CoreAudio.pcm.push"),
+                                ("stream_release", "CoreAudio.pcm.release"),
+                                ("stats", "CoreAudio.pcm.stats"),
+                                ("release_text", "CoreFoundation.CFRelease"),
+                                ("text_utf8", "CoreFoundation.CFStringGetCString.utf8"),
+                            ],
+                        ),
+                    ],
+                ),
+            ),
         ]),
     )),
 )
