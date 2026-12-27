@@ -795,8 +795,7 @@ pub fn convolve(
     turn(mono, mut fan.back, start + n * 4)
     // Each group sums every tap for both ears, first tap first. from is the newest input of its
     // last frame. Taps, input and index all go up and the windows have one length, so the compiler
-    // checks them once and runs the loop eight lanes at a time. It does not when a load is a call,
-    // or a splat takes a float.
+    // checks them once and runs the loop eight lanes at a time. It does not when a load is a call.
     for g in 0u64 .. (n + GROUP - 1) / GROUP {
         let from = (n - g * GROUP) * 4
         let at = g * GROUP * 8
@@ -808,16 +807,16 @@ pub fn convolve(
         let mut rb: F8 = simd.splat(0.0)
         let mut p = 0u64
         while p < TAPS * 4 {
-            let l: F8 = simd.from_bits((simd.splat((list.word_le(state.left, p) : u32)) : U8))
-            let r: F8 = simd.from_bits((simd.splat((list.word_le(state.right, p) : u32)) : U8))
+            let l: F8 = simd.splat(float.from_bits32(list.word_le(state.left, p)))
+            let r: F8 = simd.splat(float.from_bits32(list.word_le(state.right, p)))
             let x: F8 = simd.from_bits((simd.cast((list.lanes(a, p) : B32)) : U8))
             la = simd.add(la, simd.mul(x, l))
             ra = simd.add(ra, simd.mul(x, r))
             let y = simd.from_bits((simd.cast((list.lanes(b, p) : B32)) : U8))
             lb = simd.add(lb, simd.mul(y, l))
             rb = simd.add(rb, simd.mul(y, r))
-            let m: F8 = simd.from_bits((simd.splat((list.word_le(state.left, p + 4) : u32)) : U8))
-            let s: F8 = simd.from_bits((simd.splat((list.word_le(state.right, p + 4) : u32)) : U8))
+            let m: F8 = simd.splat(float.from_bits32(list.word_le(state.left, p + 4)))
+            let s: F8 = simd.splat(float.from_bits32(list.word_le(state.right, p + 4)))
             let z = simd.from_bits((simd.cast((list.lanes(a, p + 4) : B32)) : U8))
             la = simd.add(la, simd.mul(z, m))
             ra = simd.add(ra, simd.mul(z, s))
