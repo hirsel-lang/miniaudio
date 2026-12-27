@@ -36,12 +36,6 @@ type Voice: send {
     fir: dsp.Fir,
 }
 
-type Scratch: send {
-    line: List[f32],
-    left: List[f32],
-    right: List[f32],
-}
-
 pub opaque type Mixer: send {
     position: Vec3,
     velocity: Vec3,
@@ -49,7 +43,7 @@ pub opaque type Mixer: send {
     voices: List[Voice],
     reverb: dsp.Reverb,
     hrtf: dsp.HrtfTable,
-    scratch: Scratch,
+    line: List[f32],
     bus: List[f32],
 }
 
@@ -105,11 +99,7 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
         voices: take voices,
         reverb: dsp.reverb(),
         hrtf: dsp.hrtf_table(),
-        scratch: Scratch(
-            line: dsp.silence(HRTF_TAPS + dsp.ROOM),
-            left: dsp.silence(dsp.ROOM),
-            right: dsp.silence(dsp.ROOM),
-        ),
+        line: dsp.silence(HRTF_TAPS + dsp.ROOM),
         bus: dsp.silence(dsp.STRIDE),
     ))
 }
@@ -331,22 +321,21 @@ fn coefficients(mut v: Voice, hrtf: dsp.HrtfTable, relative: Vec3) -> f32 noallo
 }
 
 /// Adds n frames of the mono block at line[HRTF_TAPS ..] to stereo frames in bus.
-fn spatialize(mut v: Voice, mut scratch: Scratch, fade: f32, mut bus: List[f32], n: u64) noalloc {
-    dsp.filter(mut v.lp, mut scratch.line, HRTF_TAPS, n)
+fn spatialize(mut v: Voice, mut line: List[f32], fade: f32, mut bus: List[f32], n: u64) noalloc {
+    dsp.filter(mut v.lp, mut line, HRTF_TAPS, n)
     if v.use_hrtf {
-        dsp.convolve(mut v.fir, mut scratch.line, mut scratch.left, mut scratch.right, n)
-        dsp.weave(scratch.left, scratch.right, mut bus, n, fade * v.gain)
+        dsp.convolve(mut v.fir, mut line, mut bus, n, fade * v.gain)
         return
     }
     let eased = order.min(n, v.remaining)
     for i in 0u64 .. eased {
         let (l, r) = next_gain(mut v)
-        let mono = scratch.line[HRTF_TAPS + i]
+        let mono = line[HRTF_TAPS + i]
         bus[i * 2] = bus[i * 2] + mono * l * v.gain
         bus[i * 2 + 1] = bus[i * 2 + 1] + mono * r * v.gain
     }
     dsp.pan(
-        scratch.line,
+        line,
         HRTF_TAPS + eased,
         mut bus,
         eased * 2,
@@ -386,14 +375,14 @@ fn render_into(
     while done < frames {
         let count = order.min(frames - done, dsp.BLOCK)
         let end = done + count
-        dsp.load(list.slice(mono, done * 4, end * 4), mut mixer.scratch.line, HRTF_TAPS)
+        dsp.load(list.slice(mono, done * 4, end * 4), mut mixer.line, HRTF_TAPS)
         if add {
             dsp.load(list.slice(stereo, done * 8, end * 8), mut mixer.bus, 0)
         } else {
             // Adding to negative zero keeps every bit of the voice, including its zero signs.
             dsp.clear(mut mixer.bus, 0, count, -0.0f32)
         }
-        spatialize(mut mixer.voices[voice_id], mut mixer.scratch, fade, mut mixer.bus, count)
+        spatialize(mut mixer.voices[voice_id], mut mixer.line, fade, mut mixer.bus, count)
         dsp.store(mixer.bus, mut stereo, done * 8, count * 2)
         done = end
     }

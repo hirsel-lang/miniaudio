@@ -325,7 +325,7 @@ fn render_track(
     ready: List[Ready],
     slot: u64,
     frame: u64,
-    mut scratch: Scratch,
+    mut line: List[f32],
     mut pair: List[f32],
     mut bus: List[f32],
     to: u64,
@@ -335,12 +335,12 @@ fn render_track(
     if input.format.channels == 2 {
         fetch(mut track, input, ready, slot, frame, mut pair, 0, n)
     } else {
-        fetch(mut track, input, ready, slot, frame, mut scratch.line, HRTF_TAPS, n)
+        fetch(mut track, input, ready, slot, frame, mut line, HRTF_TAPS, n)
         if !input.spatial && ramped == 0 {
             if !track.muted {
                 let gain = track.gain.value
                 let (l, r) = sides(track.pan.value)
-                dsp.pan(scratch.line, HRTF_TAPS, mut bus, to, n, (gain, gain), (l, r))
+                dsp.pan(line, HRTF_TAPS, mut bus, to, n, (gain, gain), (l, r))
             }
             return
         }
@@ -356,9 +356,9 @@ fn render_track(
             },
         )
         if !input.spatial {
-            dsp.pan(scratch.line, HRTF_TAPS, mut pair, 0, n, (1.0, 1.0), (1.0, 1.0))
+            dsp.pan(line, HRTF_TAPS, mut pair, 0, n, (1.0, 1.0), (1.0, 1.0))
         } else if voice.active {
-            spatialize(mut voice, mut scratch, track.fade, mut pair, n)
+            spatialize(mut voice, mut line, track.fade, mut pair, n)
         }
     }
     for i in 0u64 .. ramped {
@@ -394,7 +394,7 @@ fn render_block(mut plan: Plan, ready: List[Ready], frame: u64, n: u64) noalloc 
                 ready,
                 slot,
                 frame,
-                mut plan.mixer.scratch,
+                mut plan.mixer.line,
                 mut plan.pair,
                 mut plan.mixer.bus,
                 0,
