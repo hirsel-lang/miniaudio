@@ -20,8 +20,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-09acc7dd
-      seed-sha256: bbbbfdd0dbac58e3884334b5d1051c0c5d48664e60da7fcc210e50f3d764ec19
+      seed: bootstrap-e53f1099
+      seed-sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
       allow: '{".":"Clock,Foreign,Net"}'
       paths: |-
         .
@@ -66,6 +66,7 @@ jobs:
         local/synthmark@1/tests/law_graph_worker_publication
         local/synthmark@1/tests/law_mark_scores
         local/synthmark@1/tests/law_synthmark_pcm_and_partitions
+        hirsel.ai/miniaudio@1/tests/law_discovery_snapshots_and_null
       checks: |
         hirsel fmt --check --signatures .
         hirsel fmt --check --signatures sound
@@ -85,8 +86,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-09acc7dd
-          sha256: bbbbfdd0dbac58e3884334b5d1051c0c5d48664e60da7fcc210e50f3d764ec19
+          seed: bootstrap-e53f1099
+          sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
       - name: Install PipeWire
         run: |
           sudo apt-get update
@@ -104,8 +105,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-09acc7dd
-          sha256: bbbbfdd0dbac58e3884334b5d1051c0c5d48664e60da7fcc210e50f3d764ec19
+          seed: bootstrap-e53f1099
+          sha256: 362144a40ff90e6d17fac00000ced3dc34765140a446e5459f216fcc52c2bf5c
       - name: Check HAL enumeration and timed null PCM on Darwin
         run: |
           hirsel test . --all --exact hirsel.ai/miniaudio@1/tests/law_headless_enumeration_repeated_and_null_safe \
