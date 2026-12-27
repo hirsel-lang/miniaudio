@@ -377,32 +377,40 @@ fn law_occupied_voice_reset_matches_fresh_slot() -> Result[(), sound.Error] {
     }
 }
 
-@test
-fn law_panning_depends_only_on_current_state() -> Result[(), sound.Error] {
-    let origin = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
-    let ahead = math3d.Vec3(x: 0.0, y: 0.0, z: -1.0)
-    let moved = math3d.Vec3(x: 3.0, y: 0.0, z: 0.0)
+/// A mixer facing -z from a place, with a voice near the origin.
+fn heard_from(listener: math3d.Vec3, hrtf: bool) -> Result[sound.Mixer, sound.Error] {
+    let still = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
     let place = math3d.Vec3(x: 1.0, y: 0.0, z: -1.0)
+    let mut mixer = sound.create_mixer(1)?
+    sound.set_listener(mut mixer, listener, math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), still)?
+    sound.set_voice_spatial(mut mixer, 0, place, still, 1.0, 100.0, 1.0, 0.0, Inverse, 0)?
+    sound.set_voice_flags(mut mixer, 0, true, hrtf, 1.0)?
+    Ok(take mixer)
+}
+
+/// A voice renders what a fresh mixer in the same state does, however it rendered before the
+/// listener moved. Catches gains or HRTF taps kept from the old place or the old mode.
+@test
+fn law_rendering_depends_only_on_current_state() -> Result[(), sound.Error] {
+    let origin = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
+    let moved = math3d.Vec3(x: 3.0, y: 0.0, z: 0.0)
     let mono = pack_f32_le([1.0f32, 0.5f32])
-    let mut used = sound.create_mixer(1)?
-    let mut fresh = sound.create_mixer(1)?
-    sound.set_voice_spatial(mut used, 0, place, origin, 1.0, 100.0, 1.0, 0.0, Inverse, 0)?
-    sound.set_voice_spatial(mut fresh, 0, place, origin, 1.0, 100.0, 1.0, 0.0, Inverse, 0)?
-    sound.set_voice_flags(mut fresh, 0, true, false, 1.0)?
-    sound.set_listener(mut fresh, moved, ahead, origin)?
-    let mut want = zero_bytes(2 * 8)
-    let _ = sound.render_voice(mut fresh, 0, mono, mut want)?
-    // The listener moves while the voice pans, then while it uses HRTF.
-    for hrtf in [false, true] {
+    let silence = zero_bytes(2 * 4)
+    for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut old = zero_bytes(2 * 8)
+        let mut want = zero_bytes(2 * 8)
         let mut got = zero_bytes(2 * 8)
-        sound.set_listener(mut used, origin, ahead, origin)?
-        sound.set_voice_flags(mut used, 0, true, false, 1.0)?
-        let _ = sound.render_voice(mut used, 0, mono, mut got)?
-        assert(got != want)
-        sound.set_listener(mut used, moved, ahead, origin)?
-        sound.set_voice_flags(mut used, 0, true, hrtf, 1.0)?
-        let _ = sound.render_voice(mut used, 0, mono, mut got)?
-        sound.set_voice_flags(mut used, 0, true, false, 1.0)?
+        let mut there = heard_from(origin, after)?
+        let _ = sound.render_voice(mut there, 0, mono, mut old)?
+        let mut here = heard_from(moved, after)?
+        let _ = sound.render_voice(mut here, 0, mono, mut want)?
+        assert(want != old)
+        // Silence settles the voice at each place and leaves no input behind.
+        let mut used = heard_from(origin, before)?
+        let _ = sound.render_voice(mut used, 0, silence, mut got)?
+        sound.set_listener(mut used, moved, math3d.Vec3(x: 0.0, y: 0.0, z: -1.0), origin)?
+        let _ = sound.render_voice(mut used, 0, silence, mut got)?
+        sound.set_voice_flags(mut used, 0, true, after, 1.0)?
         let _ = sound.render_voice(mut used, 0, mono, mut got)?
         assert(got == want)
     }

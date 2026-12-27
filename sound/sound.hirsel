@@ -14,9 +14,11 @@ pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 noalloc {
 
 pub type Error = BadArg | OutOfRange
 
-/// pose is the mixer pose that the target gains hold for, or 0 when they need computing.
+/// pose is the mixer pose that fade, the target gains and the FIR hold for, or 0 when they need
+/// computing.
 type Voice: send {
     pose: u64,
+    fade: f32,
     position: Vec3,
     velocity: Vec3,
     doppler_factor: f32,
@@ -88,6 +90,7 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
             mut voices,
             Voice(
                 pose: 0,
+                fade: 1.0,
                 position: math3d.vec3.zero(),
                 velocity: math3d.vec3.zero(),
                 doppler_factor: 1.0,
@@ -118,7 +121,7 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
         voices: take voices,
         reverb: dsp.reverb(),
         hrtf: dsp.hrtf_table(),
-        line: list.filled((HRTF_TAPS + dsp.BLOCK + 8) * 4, 0u8),
+        line: list.filled(dsp.BLOCK * 4, 0u8),
         fan: dsp.fan(),
     ))
 }
@@ -185,6 +188,9 @@ pub fn set_voice_flags(
     }
     if use_hrtf && !mixer.voices[voice_id].use_hrtf {
         dsp.clear_fir(mut mixer.voices[voice_id].fir)
+    }
+    if use_hrtf != mixer.voices[voice_id].use_hrtf {
+        mixer.voices[voice_id].pose = 0
     }
     mixer.voices[voice_id].active = active
     mixer.voices[voice_id].use_hrtf = use_hrtf
@@ -340,21 +346,31 @@ fn coefficients(mut v: Voice, hrtf: dsp.HrtfTable, relative: Vec3) -> f32 noallo
     fade
 }
 
-/// Places mono samples among the stereo frames at to, added to them or written over them.
+/// Computes what a voice needs from its place and the listener's.
+fn face(mut mixer: Mixer, voice_id: u64) noalloc {
+    let pos = local_offset(mixer, mixer.voices[voice_id])
+    let fade = coefficients(mut mixer.voices[voice_id], mixer.hrtf, pos)
+    mixer.voices[voice_id].fade = fade
+    mixer.voices[voice_id].pose = mixer.pose
+}
+
+/// Places mono samples among the first stereo frames, added to them or written over them.
 fn spatialize(
     mut v: Voice,
     mut line: Bytes,
     mut fan: dsp.Fan,
-    fade: f32,
     mono: Bytes,
     mut out: Bytes,
-    to: u64,
     add: bool,
 ) noalloc {
-    if v.use_hrtf || !dsp.bypassed(v.lp) {
-        shape(mut v, mut line, mut fan, fade, mono, mut out, to, add)
+    if !v.active {
+        if !add {
+            list.fill_slice(mut out, 0, list.len(mono) * 2, 0)
+        }
+    } else if v.use_hrtf || !dsp.bypassed(v.lp) {
+        shape(mut v, mut line, mut fan, mono, mut out, add)
     } else {
-        place(mut v, mono, mut out, to, add)
+        place(mut v, mono, mut out, 0, add)
     }
 }
 
@@ -363,29 +379,30 @@ fn shape(
     mut v: Voice,
     mut line: Bytes,
     mut fan: dsp.Fan,
-    fade: f32,
     mono: Bytes,
     mut out: Bytes,
-    to: u64,
     add: bool,
 ) noalloc {
     let mut done = 0u64
     while done < list.len(mono) {
         let end = order.min(list.len(mono), done + dsp.BLOCK * 4)
-        let block = list.slice(mono, done, end)
-        let size = end - done
+        let at = done * 2
         if dsp.bypassed(v.lp) {
-            list.copy_from_slice(mut line, HRTF_TAPS * 4, block)
+            emit(mut v, list.slice(mono, done, end), mut fan, mut out, at, add)
         } else {
-            dsp.filter(mut v.lp, block, mut line)
-        }
-        let at = to + done * 2
-        if v.use_hrtf {
-            dsp.convolve(mut v.fir, mut line, mut fan, mut out, at, size / 4, fade * v.gain, add)
-        } else {
-            place(mut v, list.slice(line, HRTF_TAPS * 4, HRTF_TAPS * 4 + size), mut out, at, add)
+            dsp.filter(mut v.lp, list.slice(mono, done, end), mut line)
+            emit(mut v, list.slice(line, 0, end - done), mut fan, mut out, at, add)
         }
         done = end
+    }
+}
+
+/// Convolves or pans at most one block.
+fn emit(mut v: Voice, mono: Bytes, mut fan: dsp.Fan, mut out: Bytes, to: u64, add: bool) noalloc {
+    if v.use_hrtf {
+        dsp.convolve(mut v.fir, mono, mut fan, mut out, to, v.fade * v.gain, add)
+    } else {
+        place(mut v, mono, mut out, to, add)
     }
 }
 
@@ -394,7 +411,7 @@ fn place(mut v: Voice, mono: Bytes, mut out: Bytes, to: u64, add: bool) noalloc 
     if v.remaining > 0 {
         ease(mut v, mono, mut out, to, add)
     } else {
-        dsp.pan(mono, mut out, to, (v.current_l, v.current_r), (v.gain, v.gain), add)
+        dsp.pan(mono, mut out, to, v.current_l, v.current_r, v.gain, v.gain, add)
     }
 }
 
@@ -408,7 +425,7 @@ fn ease(mut v: Voice, mono: Bytes, mut out: Bytes, to: u64, add: bool) noalloc {
         dsp.put(mut out, to + i * 8 + 4, x * r * v.gain, add)
     }
     let rest = list.slice(mono, eased * 4, list.len(mono))
-    dsp.pan(rest, mut out, to + eased * 8, (v.current_l, v.current_r), (v.gain, v.gain), add)
+    dsp.pan(rest, mut out, to + eased * 8, v.current_l, v.current_r, v.gain, v.gain, add)
 }
 
 fn render_into(
@@ -425,37 +442,14 @@ fn render_into(
     if n % 4 != 0 || list.len(stereo) / 8 < n / 4 {
         return Error(BadArg)
     }
-    let frames = n / 4
-    if frames == 0 {
+    if n == 0 {
         return Ok(0)
     }
-    if !mixer.voices[voice_id].active {
-        if !add {
-            list.fill_slice(mut stereo, 0, frames * 8, 0)
-        }
-        return Ok(frames)
+    if mixer.voices[voice_id].pose != mixer.pose && mixer.voices[voice_id].active {
+        face(mut mixer, voice_id)
     }
-    let mut fade = 1.0f32
-    if mixer.voices[voice_id].use_hrtf || mixer.voices[voice_id].pose != mixer.pose {
-        let pos = local_offset(mixer, mixer.voices[voice_id])
-        fade = coefficients(mut mixer.voices[voice_id], mixer.hrtf, pos)
-        mixer.voices[voice_id].pose = if mixer.voices[voice_id].use_hrtf {
-            0
-        } else {
-            mixer.pose
-        }
-    }
-    spatialize(
-        mut mixer.voices[voice_id],
-        mut mixer.line,
-        mut mixer.fan,
-        fade,
-        mono,
-        mut stereo,
-        0,
-        add,
-    )
-    Ok(frames)
+    spatialize(mut mixer.voices[voice_id], mut mixer.line, mut mixer.fan, mono, mut stereo, add)
+    Ok(n / 4)
 }
 
 pub fn render_voice(

@@ -58,7 +58,6 @@ type Track: send {
     muted: bool,
     position: u64,
     window: u64,
-    fade: f32,
 }
 
 /// Where a track's next n frames go: from byte to on, times send, added or written over.
@@ -140,10 +139,8 @@ pub fn prepare(
         if !valid_input(inputs[i]) {
             return Error(BadArg)
         }
-        let mut fade = 1.0f32
         if inputs[i].spatial {
-            let pos = local_offset(mixer, mixer.voices[i])
-            fade = coefficients(mut mixer.voices[i], mixer.hrtf, pos)
+            face(mut mixer, i)
         }
         list.push(
             mut tracks,
@@ -154,7 +151,6 @@ pub fn prepare(
                 muted: false,
                 position: 0,
                 window: 0,
-                fade: fade,
             ),
         )
     }
@@ -405,28 +401,17 @@ fn render_track(
         },
     }
     if input.spatial {
-        place_track(mut mixer, at.slot, track.fade, run, mut desk.pair)
+        spatialize(
+            mut mixer.voices[at.slot],
+            mut mixer.line,
+            mut mixer.fan,
+            run,
+            mut desk.pair,
+            false,
+        )
         fade(mut track, list.slice(desk.pair, 0, at.n * 8), 2, mut out, at)
     } else {
         fade(mut track, run, input.format.channels, mut out, at)
-    }
-}
-
-/// Spatializes mono frames into a stereo block, silent for an inactive voice.
-fn place_track(mut mixer: Mixer, slot: u64, fade: f32, mono: Bytes, mut pair: Bytes) noalloc {
-    if mixer.voices[slot].active {
-        spatialize(
-            mut mixer.voices[slot],
-            mut mixer.line,
-            mut mixer.fan,
-            fade,
-            mono,
-            mut pair,
-            0,
-            false,
-        )
-    } else {
-        list.fill_slice(mut pair, 0, list.len(mono) * 2, 0u8)
     }
 }
 
@@ -470,7 +455,8 @@ fn ramped(mut track: Track, source: Bytes, channels: u64, mut out: Bytes, at: Sp
     let pan = sides(track.pan.value)
     let rest = list.slice(source, count * width, at.n * width)
     if channels == 1 {
-        dsp.pan(rest, mut out, at.to + count * 8, (gain, gain), pan, at.add)
+        let (l, r) = pan
+        dsp.pan(rest, mut out, at.to + count * 8, gain, gain, l, r, at.add)
     } else {
         dsp.level(rest, mut out, at.to + count * 8, gain, pan, at.send, at.add)
     }
