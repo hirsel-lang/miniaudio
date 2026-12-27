@@ -14,7 +14,9 @@ pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 noalloc {
 
 pub type Error = BadArg | OutOfRange
 
+/// pose is the mixer pose that the target gains hold for, or 0 when they need computing.
 type Voice: send {
+    pose: u64,
     position: Vec3,
     velocity: Vec3,
     doppler_factor: f32,
@@ -43,7 +45,9 @@ type Axes {
     forward: Vec3,
 }
 
+/// Moving the listener starts a new pose.
 pub opaque type Mixer: send {
+    pose: u64,
     position: Vec3,
     velocity: Vec3,
     axes: Axes,
@@ -83,6 +87,7 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
         list.push(
             mut voices,
             Voice(
+                pose: 0,
                 position: math3d.vec3.zero(),
                 velocity: math3d.vec3.zero(),
                 doppler_factor: 1.0,
@@ -106,6 +111,7 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
         )
     }
     Ok(Mixer(
+        pose: 1,
         position: math3d.vec3.zero(),
         velocity: math3d.vec3.zero(),
         axes: axes(forward()),
@@ -125,6 +131,7 @@ pub fn set_listener(
     direction: Vec3,
     velocity: Vec3,
 ) -> Result[(), Error] noalloc {
+    mixer.pose += 1
     mixer.position = position
     mixer.velocity = velocity
     mixer.axes = axes(direction)
@@ -151,6 +158,7 @@ pub fn set_voice_spatial(
     if voice_id >= list.len(mixer.voices) {
         return Error(OutOfRange)
     }
+    mixer.voices[voice_id].pose = 0
     mixer.voices[voice_id].position = position
     mixer.voices[voice_id].velocity = velocity
     mixer.voices[voice_id].doppler_factor = doppler_factor
@@ -193,6 +201,7 @@ pub fn reset_voice(mut mixer: Mixer, voice_id: u64) -> Result[(), Error] noalloc
     }
     dsp.clear_fir(mut mixer.voices[voice_id].fir)
     mixer.voices[voice_id].lp = dsp.low_pass()
+    mixer.voices[voice_id].pose = 0
     mixer.voices[voice_id].initialized = false
     mixer.voices[voice_id].remaining = 0
     Ok(())
@@ -409,8 +418,16 @@ fn render_into(
         }
         return Ok(frames)
     }
-    let pos = local_offset(mixer, mixer.voices[voice_id])
-    let fade = coefficients(mut mixer.voices[voice_id], mixer.hrtf, pos)
+    let mut fade = 1.0f32
+    if mixer.voices[voice_id].use_hrtf || mixer.voices[voice_id].pose != mixer.pose {
+        let pos = local_offset(mixer, mixer.voices[voice_id])
+        fade = coefficients(mut mixer.voices[voice_id], mixer.hrtf, pos)
+        mixer.voices[voice_id].pose = if mixer.voices[voice_id].use_hrtf {
+            0
+        } else {
+            mixer.pose
+        }
+    }
     spatialize(
         mut mixer.voices[voice_id],
         mut mixer.line,

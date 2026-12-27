@@ -376,3 +376,35 @@ fn law_occupied_voice_reset_matches_fresh_slot() -> Result[(), sound.Error] {
         _ => Error(BadArg),
     }
 }
+
+@test
+fn law_panning_depends_only_on_current_state() -> Result[(), sound.Error] {
+    let origin = math3d.Vec3(x: 0.0, y: 0.0, z: 0.0)
+    let ahead = math3d.Vec3(x: 0.0, y: 0.0, z: -1.0)
+    let moved = math3d.Vec3(x: 3.0, y: 0.0, z: 0.0)
+    let place = math3d.Vec3(x: 1.0, y: 0.0, z: -1.0)
+    let mono = pack_f32_le([1.0f32, 0.5f32])
+    let mut used = sound.create_mixer(1)?
+    let mut fresh = sound.create_mixer(1)?
+    sound.set_voice_spatial(mut used, 0, place, origin, 1.0, 100.0, 1.0, 0.0, Inverse, 0)?
+    sound.set_voice_spatial(mut fresh, 0, place, origin, 1.0, 100.0, 1.0, 0.0, Inverse, 0)?
+    sound.set_voice_flags(mut fresh, 0, true, false, 1.0)?
+    sound.set_listener(mut fresh, moved, ahead, origin)?
+    let mut want = zero_bytes(2 * 8)
+    let _ = sound.render_voice(mut fresh, 0, mono, mut want)?
+    // The listener moves while the voice pans, then while it uses HRTF.
+    for hrtf in [false, true] {
+        let mut got = zero_bytes(2 * 8)
+        sound.set_listener(mut used, origin, ahead, origin)?
+        sound.set_voice_flags(mut used, 0, true, false, 1.0)?
+        let _ = sound.render_voice(mut used, 0, mono, mut got)?
+        assert(got != want)
+        sound.set_listener(mut used, moved, ahead, origin)?
+        sound.set_voice_flags(mut used, 0, true, hrtf, 1.0)?
+        let _ = sound.render_voice(mut used, 0, mono, mut got)?
+        sound.set_voice_flags(mut used, 0, true, false, 1.0)?
+        let _ = sound.render_voice(mut used, 0, mono, mut got)?
+        assert(got == want)
+    }
+    Ok(())
+}
