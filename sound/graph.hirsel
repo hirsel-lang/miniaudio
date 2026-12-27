@@ -18,13 +18,14 @@ pub type GraphCost {
     latency: u64
 }
 
-/// A node to run. A Bus adds b * gain to a.
+/// A node to run. A Bus adds b * gain to a. A Tap renders its voice times gain, added to a if add.
 type Step {
     id: u64,
     node: Node,
     a: u64,
     b: u64,
     gain: f32,
+    add: bool,
 }
 
 type Op {
@@ -32,6 +33,7 @@ type Op {
     a: u64,
     b: u64,
     gain: f32,
+    add: bool,
     dst: u64,
     start: u64,
     end: u64,
@@ -159,22 +161,41 @@ fn schedule(nodes: List[Node], out: u64, tracks: u64) -> Result[List[u64], Error
     Ok(take order)
 }
 
-/// Lists the nodes to run in order. A Bus applies the gain of a Scale that only it reads.
+/// Tells whether a node is a voice that only one node reads.
+fn sole(nodes: List[Node], readers: List[u64], i: u64) -> bool noalloc {
+    match nodes[i] {
+        Tap(_) => readers[i] == 1,
+        _ => false
+    }
+}
+
+/// Lists the nodes to run in order. A Bus applies the gain of a Scale that only it reads, and a Tap
+/// that only one Bus or Scale reads renders in that node's place.
 fn steps(nodes: List[Node], sequence: List[u64], out: u64) -> List[Step] {
     let n = list.len(nodes)
     let mut readers = list.filled(n, 0u64)
     readers[out] = 1
     for i in 0u64 .. n {
-        let (a, b) = edges(nodes[i], i)
-        readers[a] += 1
-        readers[b] += 1
+        match nodes[i] {
+            Tap(_) => {},
+            Parallel(a: a, b: b) | Bus(a: a, b: b) => {
+                readers[a] += 1
+                readers[b] += 1
+            },
+            Scale(input: a, gain: _)
+                | Processing(input: a, frames: _)
+                | Acoustic(input: a, frames: _)
+                | Feedback(input: a, frames: _) => {
+                readers[a] += 1
+            },
+        }
     }
     let mut folded = list.filled(n, false)
     let mut lowered: List[Step] = list.with_capacity(n)
     for i in 0u64 .. n {
         let node = nodes[i]
         let (a, b) = edges(node, i)
-        let mut step = Step(id: i, node: node, a: a, b: b, gain: 1.0)
+        let mut step = Step(id: i, node: node, a: a, b: b, gain: 1.0, add: false)
         if let Bus(a: _, b: _) = node {
             for (scaled, other) in [(b, a), (a, b)] {
                 if let Scale(
@@ -187,6 +208,27 @@ fn steps(nodes: List[Node], sequence: List[u64], out: u64) -> List[Step] {
                     step.gain = gain
                 }
             }
+        }
+        let direct = match node {
+            Scale(input: _, gain: gain) => {
+                step.gain = gain
+                Some((a, i))
+            },
+            Bus(a: _, b: _) => if sole(nodes, readers, step.b) {
+                Some((step.b, step.a))
+            } else if float.eq(step.gain, 1.0) {
+                Some((step.a, step.b))
+            } else {
+                None
+            },
+            _ => None,
+        }
+        if let Some((tap, base)) = direct && sole(nodes, readers, tap) {
+            folded[tap] = true
+            step.node = nodes[tap]
+            step.a = base
+            step.b = base
+            step.add = base != i
         }
         list.push(mut lowered, step)
     }
@@ -281,19 +323,18 @@ pub fn route(
     graph.out = assigned[out] * dsp.STRIDE
     let mut total = 0u64
     for step in work {
-        let Step(id: i, node: node, a: a, b: b, gain: gain) = step
+        let Step(id: i, node: node, a: a, b: b, gain: gain, add: add) = step
         let mut delay_a = true
         let mut frames = 0u64
         let mut path = latency[a]
         match node {
-            Tap(_) => {},
             Scale(input: _, gain: _) => {},
             Parallel(a: _, b: _) => {
                 path = order.max(latency[a], latency[b])
                 delay_a = latency[a] < latency[b]
                 frames = path - order.min(latency[a], latency[b])
             },
-            Bus(a: _, b: _) => {
+            Tap(_) | Bus(a: _, b: _) => {
                 path = 0
             },
             Processing(input: _, frames: f) => {
@@ -323,6 +364,7 @@ pub fn route(
                 a: assigned[a] * dsp.STRIDE,
                 b: assigned[b] * dsp.STRIDE,
                 gain: gain,
+                add: add,
                 dst: assigned[i] * dsp.STRIDE,
                 start: total,
                 end: total + frames,
@@ -392,8 +434,17 @@ fn run_op(mut op: Op, mut scratch: Bytes, mut delays: Bytes, spare: u64, n: u64)
     }
 }
 
-/// Renders one track into a scratch block that holds nothing else.
-fn tap_track(mut plan: Plan, ready: List[Ready], slot: u64, frame: u64, to: u64, n: u64) noalloc {
+/// Renders one track times gain into a scratch block, added to what it holds or written over it.
+fn tap_track(
+    mut plan: Plan,
+    ready: List[Ready],
+    slot: u64,
+    frame: u64,
+    to: u64,
+    n: u64,
+    gain: f32,
+    add: bool,
+) noalloc {
     render_track(
         mut plan.tracks[slot],
         mut plan.mixer.voices[slot],
@@ -408,8 +459,39 @@ fn tap_track(mut plan: Plan, ready: List[Ready], slot: u64, frame: u64, to: u64,
         mut plan.routing.scratch,
         to,
         n,
-        false,
+        gain,
+        add,
     )
+}
+
+/// Runs a Tap: straight into the block it feeds where the track allows, else through its own block.
+fn run_tap(
+    mut plan: Plan,
+    ready: List[Ready],
+    k: u64,
+    slot: u64,
+    frame: u64,
+    spare: u64,
+    n: u64,
+) noalloc {
+    let Op(a: a, gain: gain, add: add, dst: dst, ..) = plan.routing.ops[k]
+    let mut from = spare
+    if let Some(place) = plan.routing.early[slot] {
+        from = place
+    } else if (add || !float.eq(gain, 1.0)) && !direct_send(plan.tracks[slot], plan.inputs[slot]) {
+        tap_track(mut plan, ready, slot, frame, spare, n, 1.0, false)
+    } else {
+        if add && a != dst {
+            list.copy_within(mut plan.routing.scratch, a, dst, n * 8)
+        }
+        tap_track(mut plan, ready, slot, frame, dst, n, gain, add)
+        return
+    }
+    if add {
+        dsp.sum(mut plan.routing.scratch, a, from, dst, n, gain)
+    } else {
+        dsp.scale(mut plan.routing.scratch, from, dst, n, gain)
+    }
 }
 
 fn process(
@@ -423,16 +505,12 @@ fn process(
     let spare = plan.routing.pairs * dsp.STRIDE
     for slot in 0u64 .. list.len(plan.tracks) {
         if let Some(dst) = plan.routing.early[slot] {
-            tap_track(mut plan, ready, slot, frame, dst, n)
+            tap_track(mut plan, ready, slot, frame, dst, n, 1.0, false)
         }
     }
     for k in 0u64 .. list.len(plan.routing.ops) {
         if let Tap(slot) = plan.routing.ops[k].node {
-            let dst = plan.routing.ops[k].dst
-            match plan.routing.early[slot] {
-                Some(from) => list.copy_within(mut plan.routing.scratch, from, dst, n * 8),
-                None => tap_track(mut plan, ready, slot, frame, dst, n),
-            }
+            run_tap(mut plan, ready, k, slot, frame, spare, n)
         } else {
             run_op(
                 mut plan.routing.ops[k],

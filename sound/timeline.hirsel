@@ -369,7 +369,8 @@ fn gather(
     list.fill_slice(mut dst, done * width, (n - done) * width, 0u8)
 }
 
-/// Adds the track's next n frames to the stereo frames of out at to, or writes them over it.
+/// Adds the track's next n frames times send to the stereo frames of out at to, or writes them
+/// over it. Only a track that direct_send accepts takes a send other than 1.
 fn render_track(
     mut track: Track,
     mut voice: Voice,
@@ -384,6 +385,7 @@ fn render_track(
     mut out: Bytes,
     to: u64,
     n: u64,
+    send: f32,
     add: bool,
 ) noalloc {
     let size = n * input.format.channels * 4
@@ -403,6 +405,7 @@ fn render_track(
                     mut out,
                     to,
                     n,
+                    send,
                     add,
                 )
             },
@@ -419,6 +422,7 @@ fn render_track(
                     mut out,
                     to,
                     n,
+                    send,
                     add,
                 )
             },
@@ -427,10 +431,10 @@ fn render_track(
     }
     gather(mut track, input, ready, slot, frame, mut scratch, n)
     let run = list.slice(scratch, 0, size)
-    mix(mut track, mut voice, input, run, mut line, mut fan, mut pair, mut out, to, n, add)
+    mix(mut track, mut voice, input, run, mut line, mut fan, mut pair, mut out, to, n, send, add)
 }
 
-/// Places n source frames at the track's gain and pan among the stereo frames of out at to.
+/// Places n source frames at the track's gain and pan, times send, among the frames of out at to.
 fn mix(
     mut track: Track,
     mut voice: Voice,
@@ -442,10 +446,11 @@ fn mix(
     mut out: Bytes,
     to: u64,
     n: u64,
+    send: f32,
     add: bool,
 ) noalloc {
     if !input.spatial {
-        fade(mut track, source, input.format.channels, mut out, to, n, add)
+        fade(mut track, source, input.format.channels, mut out, to, n, send, add)
         return
     }
     if voice.active {
@@ -453,7 +458,13 @@ fn mix(
     } else {
         list.fill_slice(mut pair, 0, n * 8, 0u8)
     }
-    fade(mut track, pair, 2, mut out, to, n, add)
+    fade(mut track, pair, 2, mut out, to, n, send, add)
+}
+
+/// Tells whether a track can render straight into a bus. A muted track still adds zeros there, and
+/// plain mono has no send.
+fn direct_send(track: Track, input: Input) -> bool noalloc {
+    !track.muted && (input.spatial || input.format.channels == 2)
 }
 
 fn fade(
@@ -463,6 +474,7 @@ fn fade(
     mut out: Bytes,
     to: u64,
     n: u64,
+    send: f32,
     add: bool,
 ) noalloc {
     let ramped = order.min(n, order.max(track.gain.remaining, track.pan.remaining))
@@ -472,8 +484,9 @@ fn fade(
         if !track.muted {
             let at = i * channels * 4
             let q = to + i * 8
-            dsp.put(mut out, q, read_pcm(source, at) * gain * l, add)
-            dsp.put(mut out, q + 4, read_pcm(source, at + channels * 4 - 4) * gain * r, add)
+            dsp.put(mut out, q, read_pcm(source, at) * gain * l * send, add)
+            let right = read_pcm(source, at + channels * 4 - 4)
+            dsp.put(mut out, q + 4, right * gain * r * send, add)
         }
     }
     if track.muted {
@@ -488,7 +501,7 @@ fn fade(
     if channels == 1 {
         dsp.pan(rest, mut out, to + ramped * 8, (gain, gain), (l, r), add)
     } else {
-        dsp.level(rest, mut out, to + ramped * 8, gain, l, r, add)
+        dsp.level(rest, mut out, to + ramped * 8, gain, (l, r), send, add)
     }
 }
 
@@ -524,6 +537,7 @@ fn render_block(
                 mut out,
                 to,
                 n,
+                1.0,
                 true,
             )
         }

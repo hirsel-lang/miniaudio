@@ -87,20 +87,33 @@ pub fn put(mut out: Bytes, to: u64, x: f32, add: bool) noalloc {
     list.set_word_le(mut out, to, float.to_bits32(y))
 }
 
-/// Stereo frames times gain times (l, r), added to the frames at to or written over them.
-pub fn level(pair: Bytes, mut out: Bytes, to: u64, gain: f32, l: f32, r: f32, add: bool) noalloc {
+/// Stereo frames times gain times (l, r) times send, added to the frames at to or written over
+/// them.
+pub fn level(
+    pair: Bytes,
+    mut out: Bytes,
+    to: u64,
+    gain: f32,
+    sides: (f32, f32),
+    send: f32,
+    add: bool,
+) noalloc {
+    let (l, r) = sides
     let volume: F8 = simd.splat(gain)
-    let sides: F8 = simd.from([l, r, l, r, l, r, l, r])
+    let pans: F8 = simd.from([l, r, l, r, l, r, l, r])
+    let sent: F8 = simd.splat(send)
     let n = list.len(pair) / 8
     if add {
         for i in 0u64 .. n / 8 {
             let q = stride(to, i)
+            let _: B32 = list.lanes(out, q + 32)
+            let _: B32 = list.lanes(pair, i * 64 + 32)
             let x0 = simd.from_bits((simd.cast((list.lanes(pair, i * 64) : B32)) : U8))
             let x1 = simd.from_bits((simd.cast((list.lanes(pair, i * 64 + 32) : B32)) : U8))
             let a0 = simd.from_bits((simd.cast((list.lanes(out, q) : B32)) : U8))
             let a1 = simd.from_bits((simd.cast((list.lanes(out, q + 32) : B32)) : U8))
-            let y0 = simd.add(a0, simd.mul(simd.mul(x0, volume), sides))
-            let y1 = simd.add(a1, simd.mul(simd.mul(x1, volume), sides))
+            let y0 = simd.add(a0, simd.mul(simd.mul(simd.mul(x0, volume), pans), sent))
+            let y1 = simd.add(a1, simd.mul(simd.mul(simd.mul(x1, volume), pans), sent))
             list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
             list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
         }
@@ -108,18 +121,21 @@ pub fn level(pair: Bytes, mut out: Bytes, to: u64, gain: f32, l: f32, r: f32, ad
         for i in 0u64 .. n / 8 {
             let q = stride(to, i)
             let _: B32 = list.lanes(out, q + 32)
+            let _: B32 = list.lanes(pair, i * 64 + 32)
             let x0 = simd.from_bits((simd.cast((list.lanes(pair, i * 64) : B32)) : U8))
             let x1 = simd.from_bits((simd.cast((list.lanes(pair, i * 64 + 32) : B32)) : U8))
-            let y0 = simd.mul(simd.mul(x0, volume), sides)
-            let y1 = simd.mul(simd.mul(x1, volume), sides)
+            let y0 = simd.mul(simd.mul(simd.mul(x0, volume), pans), sent)
+            let y1 = simd.mul(simd.mul(simd.mul(x1, volume), pans), sent)
             list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
             list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
         }
     }
     for i in n / 8 * 8 .. n {
         let q = to + i * 8
-        put(mut out, q, float.from_bits32(list.word_le(pair, i * 8)) * gain * l, add)
-        put(mut out, q + 4, float.from_bits32(list.word_le(pair, i * 8 + 4)) * gain * r, add)
+        let x = float.from_bits32(list.word_le(pair, i * 8))
+        let y = float.from_bits32(list.word_le(pair, i * 8 + 4))
+        put(mut out, q, x * gain * l * send, add)
+        put(mut out, q + 4, y * gain * r * send, add)
     }
 }
 
@@ -130,6 +146,7 @@ pub fn scale(mut blocks: Bytes, from: u64, to: u64, n: u64, gain: f32) noalloc {
         let p = stride(from, i)
         let q = stride(to, i)
         let _: B32 = list.lanes(blocks, q + 32)
+        let _: B32 = list.lanes(blocks, p + 32)
         let x0 = simd.from_bits((simd.cast((list.lanes(blocks, p) : B32)) : U8))
         let x1 = simd.from_bits((simd.cast((list.lanes(blocks, p + 32) : B32)) : U8))
         let y0 = simd.mul(x0, volume)
@@ -147,6 +164,8 @@ pub fn sum(mut blocks: Bytes, a: u64, b: u64, to: u64, n: u64, gain: f32) noallo
         let o = stride(b, i)
         let q = stride(to, i)
         let _: B32 = list.lanes(blocks, q + 32)
+        let _: B32 = list.lanes(blocks, p + 32)
+        let _: B32 = list.lanes(blocks, o + 32)
         let x0 = simd.from_bits((simd.cast((list.lanes(blocks, p) : B32)) : U8))
         let x1 = simd.from_bits((simd.cast((list.lanes(blocks, p + 32) : B32)) : U8))
         let a0 = simd.from_bits((simd.cast((list.lanes(blocks, o) : B32)) : U8))
