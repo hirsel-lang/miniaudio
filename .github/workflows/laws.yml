@@ -50,6 +50,7 @@ jobs:
         hirsel.ai/sound@1/tests/law_mix_add_hrtf_zero_alloc
         hirsel.ai/sound@1/tests/law_occlusion_thicker_never_raises_cutoff
         hirsel.ai/sound@1/tests/law_occupied_voice_reset_matches_fresh_slot
+        hirsel.ai/sound@1/tests/law_panning_depends_only_on_current_state
         hirsel.ai/sound@1/tests/law_publication_boundary_and_epoch
         hirsel.ai/sound@1/tests/law_range_partition_and_zero_alloc
         hirsel.ai/sound@1/tests/law_reverb_retains_history_across_blocks
