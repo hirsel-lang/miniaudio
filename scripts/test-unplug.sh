@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs law_virtual_named_unplug on a private PipeWire graph: opens the test
-# sink and source, waits until the law's streams are linked to them, then
-# removes both nodes under the running streams. Needs pipewire, wireplumber,
+# sink and source, waits until the law's streams are linked to them and carry
+# frames, then removes both nodes under the running streams. Needs pipewire, wireplumber,
 # pw-cli, pw-link and dbus-run-session. Tests run with an empty environment, so
 # the graph listens in libpipewire's system directory, /run/pipewire: create it,
 # owned by the current user, on a machine where no other server uses it.
@@ -110,7 +110,14 @@ both_linked() {
 }
 until_true "the streams were not linked to the test devices" both_linked
 [[ $links != *hma-default-* ]] || fail "a stream was linked to a default device"
-sleep 0.5
+# The law links a second stream to the sink once both devices have carried frames.
+both_flowing() {
+    links=$(pw-link --links 2>/dev/null) || return 1
+    [[ $(grep -c -- '|-> hma-test-sink:playback_FL' <<< "$links") -ge 2 ]] && return 0
+    kill -0 "$law" 2>/dev/null || fail "the law ended before its streams carried frames"
+    return 1
+}
+until_true "the streams carried no frames" both_flowing
 pw-cli destroy hma-test-sink >> "$work/nodes.log" 2>&1
 pw-cli destroy hma-test-source >> "$work/nodes.log" 2>&1
 wait "$law" || fail "the law did not pass"

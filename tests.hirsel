@@ -606,6 +606,20 @@ fn law_virtual_named_unplug(
     assert(miniaudio.push_playback(mut out, pcm)? > 0)
     let mut polls: u64 = 0
     while polls < 500
+        && (
+            miniaudio.device_stats(mut out)?.callback_frames_total == 0
+                || miniaudio.device_stats(mut inp)?.callback_frames_total == 0
+        ) {
+        std.clock.sleep_ns(c, 10_000_000)
+        polls = polls + 1
+    }
+    assert(miniaudio.device_stats(mut out)?.callback_frames_total > 0)
+    assert(miniaudio.device_stats(mut inp)?.callback_frames_total > 0)
+    // A second stream on the sink tells the graph owner that both devices carry frames.
+    let mut flowing = miniaudio.open_device_on(f, Playback, Id("hma-test-sink"), 2, 4096, false)?
+    miniaudio.start_device(mut flowing)?
+    polls = 0
+    while polls < 500
         && (miniaudio.device_state(mut out) != Lost || miniaudio.device_state(mut inp) != Lost) {
         std.clock.sleep_ns(c, 10_000_000)
         polls = polls + 1
