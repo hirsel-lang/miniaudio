@@ -80,12 +80,14 @@ wireplumber > "$work/wireplumber.log" 2>&1 &
 pids+=($!)
 
 node() {
-    pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$1 media.class=$2 priority.session=$3 audio.position=[ FL FR ] object.linger=true }" >> "$work/nodes.log" 2>&1
+    pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$1 media.class=$2 priority.session=$3 ${4:-} audio.position=[ FL FR ] object.linger=true }" >> "$work/nodes.log" 2>&1
 }
 node hma-default-sink Audio/Sink 2000
 node hma-test-sink Audio/Sink 100
 node hma-default-source Audio/Source/Virtual 2000
-node hma-test-source Audio/Source/Virtual 100
+# A virtual source has no upstream driver for WirePlumber to activate. Make the
+# selected source a driver so its capture callbacks advance during the law.
+node hma-test-source Audio/Source/Virtual 100 node.driver=true
 defaults_ready() {
     local metadata
     metadata=$(pw-metadata 0 2>/dev/null) || return 1
