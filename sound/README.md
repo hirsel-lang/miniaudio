@@ -102,6 +102,8 @@ playing. Only `Start` enables playback. Set spatial slots active with
 listener, attenuation, occlusion and reverb there too. Preparation resolves
 KEMAR coefficients. A spatial voice keeps its filter history across stops
 and starts. The reverb sees the summed stereo mix. No limiter is applied.
+Rendering works in blocks of at most 480 frames, cut shorter at events and
+to the shortest feedback delay. The cuts do not change the output.
 
 `render` returns the number of frames overwritten. `OutOfRange` means a
 capacity or render range overflow. `BadArg` covers malformed windows,
@@ -172,8 +174,10 @@ rejects more than 1,024 nodes, unreachable nodes, bad references and cycles
 that remain after removing feedback writes. Invalid graphs return `BadArg`.
 The supplied bounds cover live scratch pairs and total delay pairs, including
 compensation. The latter has a hard ceiling of 16,777,216. Exceeding storage
-returns `OutOfRange`. These counts exclude the original plan, per-track
-sample, operation descriptors and preparation workspace. `graph_cost` reports
+returns `OutOfRange`. A scratch pair stores one stereo block of up to 480
+frames, about 4 KiB. These counts exclude the original plan, one block per
+voice tapped more than once, one spare block, operation descriptors and
+preparation workspace. `graph_cost` reports
 the allocated pairs and output processing latency. It does not bound the
 wall-clock time of a call.
 

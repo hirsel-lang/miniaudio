@@ -36,6 +36,12 @@ type Voice: send {
     fir: dsp.Fir,
 }
 
+type Scratch: send {
+    line: List[f32],
+    left: List[f32],
+    right: List[f32],
+}
+
 pub opaque type Mixer: send {
     position: Vec3,
     velocity: Vec3,
@@ -43,7 +49,8 @@ pub opaque type Mixer: send {
     voices: List[Voice],
     reverb: dsp.Reverb,
     hrtf: dsp.HrtfTable,
-    hrtf_taps: List[(f32, f32)],
+    scratch: Scratch,
+    bus: List[f32],
 }
 
 fn forward() -> Vec3 noalloc {
@@ -91,8 +98,6 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
             ),
         )
     }
-    let mut hrtf_taps: List[(f32, f32)] = list.with_capacity(HRTF_TAPS)
-    list.fill(mut hrtf_taps, HRTF_TAPS, (0.0f32, 0.0f32))
     Ok(Mixer(
         position: math3d.vec3.zero(),
         velocity: math3d.vec3.zero(),
@@ -100,7 +105,12 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
         voices: take voices,
         reverb: dsp.reverb(),
         hrtf: dsp.hrtf_table(),
-        hrtf_taps: take hrtf_taps,
+        scratch: Scratch(
+            line: dsp.silence(HRTF_TAPS + dsp.ROOM),
+            left: dsp.silence(dsp.ROOM),
+            right: dsp.silence(dsp.ROOM),
+        ),
+        bus: dsp.silence(dsp.STRIDE),
     ))
 }
 
@@ -293,12 +303,7 @@ fn write_pcm(mut dst: Bytes, offset: u64, value: f32) noalloc {
     list.set_word_le(mut dst, offset, float.to_bits32(value))
 }
 
-fn coefficients(
-    mut v: Voice,
-    hrtf: dsp.HrtfTable,
-    mut impulse: List[(f32, f32)],
-    relative: Vec3,
-) -> f32 noalloc {
+fn coefficients(mut v: Voice, hrtf: dsp.HrtfTable, relative: Vec3) -> f32 noalloc {
     let distance = math3d.vec3.length(relative)
     let fade = distance_gain(v, distance)
     if v.use_hrtf {
@@ -312,9 +317,7 @@ fn coefficients(
             (0.0f32, 0.0f32)
         }
         let (row, swap) = dsp.direction_in(hrtf, az, el)
-        for k in 0u64 .. HRTF_TAPS {
-            impulse[k] = dsp.tap_in(hrtf, row, k, swap)
-        }
+        dsp.aim_fir(mut v.fir, hrtf, row, swap)
     } else {
         let pan = if float.gt(distance, 1e-6) {
             relative.x / distance
@@ -327,55 +330,31 @@ fn coefficients(
     fade
 }
 
-fn spatial_sample(
-    mut v: Voice,
-    impulse: List[(f32, f32)],
-    fade: f32,
-    sample: f32,
-) -> (f32, f32) noalloc {
-    let mono_sample = dsp.filter(mut v.lp, sample)
+/// Adds n frames of the mono block at line[HRTF_TAPS ..] to stereo frames in bus.
+fn spatialize(mut v: Voice, mut scratch: Scratch, fade: f32, mut bus: List[f32], n: u64) noalloc {
+    dsp.filter(mut v.lp, mut scratch.line, HRTF_TAPS, n)
     if v.use_hrtf {
-        let (l, r) = dsp.convolve(mut v.fir, impulse, mono_sample)
-        let gain = fade * v.gain
-        (l * gain, r * gain)
-    } else {
-        let (l, r) = next_gain(mut v)
-        (mono_sample * l * v.gain, mono_sample * r * v.gain)
-    }
-}
-
-fn mix_block(
-    mut v: Voice,
-    hrtf: dsp.HrtfTable,
-    mut impulse: List[(f32, f32)],
-    relative: Vec3,
-    mono: Bytes,
-    mut stereo: Bytes,
-    frames: u64,
-    add: bool,
-) noalloc {
-    if !v.active {
-        if !add {
-            for i in 0u64 .. frames * 2 {
-                write_pcm(mut stereo, i * 4, 0.0)
-            }
-        }
+        dsp.convolve(mut v.fir, mut scratch.line, mut scratch.left, mut scratch.right, n)
+        dsp.weave(scratch.left, scratch.right, mut bus, n, fade * v.gain)
         return
     }
-    let fade = coefficients(mut v, hrtf, mut impulse, relative)
-    for i in 0u64 .. frames {
-        let (left, right) = spatial_sample(mut v, impulse, fade, read_pcm(mono, i * 4))
-        let offset = i * 8
-        if add {
-            let prior_l = read_pcm(stereo, offset)
-            let prior_r = read_pcm(stereo, offset + 4)
-            write_pcm(mut stereo, offset, prior_l + left)
-            write_pcm(mut stereo, offset + 4, prior_r + right)
-        } else {
-            write_pcm(mut stereo, offset, left)
-            write_pcm(mut stereo, offset + 4, right)
-        }
+    let eased = order.min(n, v.remaining)
+    for i in 0u64 .. eased {
+        let (l, r) = next_gain(mut v)
+        let mono = scratch.line[HRTF_TAPS + i]
+        bus[i * 2] = bus[i * 2] + mono * l * v.gain
+        bus[i * 2 + 1] = bus[i * 2 + 1] + mono * r * v.gain
     }
+    dsp.pan(
+        scratch.line,
+        HRTF_TAPS + eased,
+        mut bus,
+        eased * 2,
+        n - eased,
+        v.current_l,
+        v.current_r,
+        v.gain,
+    )
 }
 
 fn render_into(
@@ -393,18 +372,31 @@ fn render_into(
         return Error(BadArg)
     }
     let frames = n / 4
-    if frames > 0 {
-        let pos = local_offset(mixer, mixer.voices[voice_id])
-        mix_block(
-            mut mixer.voices[voice_id],
-            mixer.hrtf,
-            mut mixer.hrtf_taps,
-            pos,
-            mono,
-            mut stereo,
-            frames,
-            add,
-        )
+    if frames == 0 {
+        return Ok(0)
+    }
+    if !mixer.voices[voice_id].active {
+        if !add {
+            list.fill_slice(mut stereo, 0, frames * 8, 0)
+        }
+        return Ok(frames)
+    }
+    let pos = local_offset(mixer, mixer.voices[voice_id])
+    let fade = coefficients(mut mixer.voices[voice_id], mixer.hrtf, pos)
+    let mut done = 0u64
+    while done < frames {
+        let count = order.min(frames - done, dsp.BLOCK)
+        let end = done + count
+        dsp.load(list.slice(mono, done * 4, end * 4), mut mixer.scratch.line, HRTF_TAPS)
+        if add {
+            dsp.load(list.slice(stereo, done * 8, end * 8), mut mixer.bus, 0)
+        } else {
+            // Adding to negative zero keeps every bit of the voice, including its zero signs.
+            list.fill_slice(mut mixer.bus, 0, dsp.STRIDE, -0.0f32)
+        }
+        spatialize(mut mixer.voices[voice_id], mut mixer.scratch, fade, mut mixer.bus, count)
+        dsp.store(mixer.bus, mut stereo, done * 8, count * 2)
+        done = end
     }
     Ok(frames)
 }
@@ -436,18 +428,14 @@ pub fn apply_reverb(mut mixer: Mixer, mut stereo_io: Bytes) -> Result[u64, Error
     if !dsp.reverb_enabled(mixer.reverb) {
         return Ok(frames)
     }
-    for i in 0u64 .. frames {
-        let offset = i * 8
-        let (
-            l,
-            r,
-        ) = dsp.apply_reverb(
-            mut mixer.reverb,
-            read_pcm(stereo_io, offset),
-            read_pcm(stereo_io, offset + 4),
-        )
-        write_pcm(mut stereo_io, offset, l)
-        write_pcm(mut stereo_io, offset + 4, r)
+    let mut done = 0u64
+    while done < frames {
+        let count = order.min(frames - done, dsp.BLOCK)
+        let end = done + count
+        dsp.load(list.slice(stereo_io, done * 8, end * 8), mut mixer.bus, 0)
+        dsp.apply_reverb(mut mixer.reverb, mut mixer.bus, count)
+        dsp.store(mixer.bus, mut stereo_io, done * 8, count * 2)
+        done = end
     }
     Ok(frames)
 }

@@ -29,11 +29,16 @@ type Op {
     delay_a: bool,
 }
 
+/// Every scratch slot holds one stereo block. Slots past pairs are a spare block, then one block
+/// for each voice that several taps read.
 type Routing: send {
     ops: List[Op],
-    scratch: List[(f32, f32)],
-    delays: List[(f32, f32)],
+    scratch: List[f32],
+    pairs: u64,
+    delays: List[f32],
     feedback: List[u64],
+    early: List[Option[u64]],
+    longest: u64,
     out: u64,
     latency: u64,
 }
@@ -42,8 +47,11 @@ fn direct() -> Routing {
     Routing(
         ops: list.new(),
         scratch: list.new(),
+        pairs: 0,
         delays: list.new(),
         feedback: list.new(),
+        early: list.new(),
+        longest: dsp.BLOCK,
         out: 0,
         latency: 0,
     )
@@ -51,8 +59,8 @@ fn direct() -> Routing {
 
 pub fn graph_cost(p: Plan) -> GraphCost noalloc {
     GraphCost(
-        scratch_pairs: list.len(p.routing.scratch),
-        delay_pairs: list.len(p.routing.delays),
+        scratch_pairs: p.routing.pairs,
+        delay_pairs: list.len(p.routing.delays) / 2,
         latency: p.routing.latency,
     )
 }
@@ -183,6 +191,30 @@ fn slots(
     Ok((take assigned, list.len(expires)))
 }
 
+/// Finds the voices to render before the ops run: a voice with one tap renders at that tap.
+fn early(nodes: List[Node], tracks: u64, spare: u64) -> (List[Option[u64]], u64) {
+    let mut taps = list.filled(tracks, 0u64)
+    for node in nodes {
+        if let Tap(slot) = node {
+            taps[slot] += 1
+        }
+    }
+    let mut places: List[Option[u64]] = list.with_capacity(tracks)
+    let mut blocks = spare + 1
+    for n in taps {
+        let place = match n {
+            0 => Some(spare * dsp.STRIDE),
+            1 => None,
+            _ => Some(blocks * dsp.STRIDE),
+        }
+        if n > 1 {
+            blocks += 1
+        }
+        list.push(mut places, place)
+    }
+    (take places, blocks)
+}
+
 /// Bind a fresh plan to one stereo output. Node numbers are indices in nodes.
 pub fn route(
     take plan: Plan,
@@ -202,7 +234,7 @@ pub fn route(
     let mut latency: List[u64] = list.new()
     list.fill(mut latency, n, 0)
     let mut graph = direct()
-    graph.out = assigned[out]
+    graph.out = assigned[out] * dsp.STRIDE
     let mut total = 0u64
     for i in schedule_order {
         let node = nodes[i]
@@ -231,6 +263,7 @@ pub fn route(
                 list.push(mut graph.feedback, list.len(graph.ops))
                 frames = f
                 path = 0
+                graph.longest = order.min(graph.longest, f)
             },
         }
         if !fits(total, frames, order.min(bounds.delay_pairs, 16777216)) {
@@ -244,9 +277,9 @@ pub fn route(
             mut graph.ops,
             Op(
                 node: node,
-                a: assigned[a],
-                b: assigned[b],
-                dst: assigned[i],
+                a: assigned[a] * dsp.STRIDE,
+                b: assigned[b] * dsp.STRIDE,
+                dst: assigned[i] * dsp.STRIDE,
                 start: total,
                 end: total + frames,
                 cursor: total,
@@ -256,77 +289,134 @@ pub fn route(
         total += frames
     }
     graph.latency = latency[out]
-    list.fill(mut graph.scratch, count, (0.0f32, 0.0f32))
-    list.fill(mut graph.delays, total, (0.0f32, 0.0f32))
+    let (places, blocks) = early(nodes, list.len(plan.tracks), count)
+    graph.early = take places
+    graph.pairs = count
+    graph.scratch = dsp.silence(blocks * dsp.STRIDE)
+    graph.delays = dsp.silence(total * 2)
     Ok(take plan with { routing: take graph })
 }
 
-fn store_sample(mut op: Op, mut delays: List[(f32, f32)], sample: (f32, f32)) noalloc {
-    delays[op.cursor] = sample
-    op.cursor += 1
-    if op.cursor == op.end {
-        op.cursor = op.start
-    }
-}
-
-fn delayed(mut op: Op, mut delays: List[(f32, f32)], sample: (f32, f32)) -> (f32, f32) noalloc {
-    if op.end == op.start {
-        return sample
-    }
-    let prior = delays[op.cursor]
-    store_sample(mut op, mut delays, sample)
-    prior
-}
-
-fn run_op(
+/// Passes n frames through the op's delay line in runs that stop where the line wraps.
+fn delayed(
     mut op: Op,
-    scratch: List[(f32, f32)],
-    mut delays: List[(f32, f32)],
-    tracks: List[Track],
-) -> (f32, f32) noalloc {
+    mut delays: List[f32],
+    mut scratch: List[f32],
+    from: u64,
+    to: u64,
+    n: u64,
+) noalloc {
+    let mut done = 0u64
+    while done < n {
+        let run = order.min(n - done, op.end - op.cursor)
+        let at = done * 2
+        dsp.exchange(mut delays, op.cursor * 2, mut scratch, from + at, to + at, run * 2)
+        done += run
+        op.cursor += run
+        if op.cursor == op.end {
+            op.cursor = op.start
+        }
+    }
+}
+
+fn recall(op: Op, delays: List[f32], mut scratch: List[f32], n: u64) noalloc {
+    let head = order.min(n, op.end - op.cursor)
+    let from = op.cursor * 2
+    list.copy_from_slice(mut scratch, op.dst, list.slice(delays, from, from + head * 2))
+    let rest = op.start * 2
+    let tail = list.slice(delays, rest, rest + (n - head) * 2)
+    list.copy_from_slice(mut scratch, op.dst + head * 2, tail)
+}
+
+fn run_op(mut op: Op, mut scratch: List[f32], mut delays: List[f32], spare: u64, n: u64) noalloc {
+    let still = op.end == op.start
     let node = op.node
     match node {
-        Tap(i) => tracks[i].sample,
-        Scale(input: _, gain: gain) => {
-            let (l, r) = scratch[op.a]
-            (l * gain, r * gain)
+        Tap(_) => {},
+        Scale(input: _, gain: gain) => dsp.scale(mut scratch, op.a, op.dst, n, gain),
+        Feedback(input: _, frames: _) => recall(op, delays, mut scratch, n),
+        Processing(input: _, frames: _) | Acoustic(input: _, frames: _) => if still {
+            list.copy_within(mut scratch, op.a, op.dst, n * 2)
+        } else {
+            let (from, to) = (op.a, op.dst)
+            delayed(mut op, mut delays, mut scratch, from, to, n)
         },
-        Feedback(input: _, frames: _) => delays[op.cursor],
-        Processing(input: _, frames: _) => {
-            let x = scratch[op.a]
-            delayed(mut op, mut delays, x)
-        },
-        Acoustic(input: _, frames: _) => {
-            let x = scratch[op.a]
-            delayed(mut op, mut delays, x)
-        },
-        _ => {
-            let mut a = scratch[op.a]
-            let mut b = scratch[op.b]
-            if op.delay_a {
-                a = delayed(mut op, mut delays, a)
+        Parallel(a: _, b: _) | Bus(a: _, b: _) => if still {
+            dsp.sum(mut scratch, op.a, op.b, op.dst, n)
+        } else {
+            let (late, prompt) = if op.delay_a {
+                (op.a, op.b)
             } else {
-                b = delayed(mut op, mut delays, b)
+                (op.b, op.a)
             }
-            let (l, r) = a
-            let (x, y) = b
-            (l + x, r + y)
+            delayed(mut op, mut delays, mut scratch, late, spare, n)
+            dsp.sum(mut scratch, spare, prompt, op.dst, n)
         },
     }
 }
 
-fn process(mut graph: Routing, tracks: List[Track]) -> (f32, f32) noalloc {
-    for k in 0u64 .. list.len(graph.ops) {
-        let dst = graph.ops[k].dst
-        let sample = run_op(mut graph.ops[k], graph.scratch, mut graph.delays, tracks)
-        graph.scratch[dst] = sample
+/// Renders one track into a scratch block that holds nothing else.
+fn tap_track(mut plan: Plan, ready: List[Ready], slot: u64, frame: u64, to: u64, n: u64) noalloc {
+    let blank = if plan.tracks[slot].muted {
+        0.0f32
+    } else {
+        -0.0f32
     }
-    // A history write must see this sample's final input, even on a back edge.
-    for k in graph.feedback {
-        let x = graph.scratch[graph.ops[k].a]
-        store_sample(mut graph.ops[k], mut graph.delays, x)
+    list.fill_slice(mut plan.routing.scratch, to, dsp.STRIDE, blank)
+    render_track(
+        mut plan.tracks[slot],
+        mut plan.mixer.voices[slot],
+        plan.inputs[slot],
+        ready,
+        slot,
+        frame,
+        mut plan.mixer.scratch,
+        mut plan.pair,
+        mut plan.routing.scratch,
+        to,
+        n,
+    )
+}
+
+fn process(mut plan: Plan, ready: List[Ready], frame: u64, n: u64) noalloc {
+    let spare = plan.routing.pairs * dsp.STRIDE
+    for slot in 0u64 .. list.len(plan.tracks) {
+        if let Some(to) = plan.routing.early[slot] {
+            tap_track(mut plan, ready, slot, frame, to, n)
+        }
     }
-    graph.scratch[graph.out]
+    for k in 0u64 .. list.len(plan.routing.ops) {
+        if let Tap(slot) = plan.routing.ops[k].node {
+            let dst = plan.routing.ops[k].dst
+            match plan.routing.early[slot] {
+                Some(from) => list.copy_within(mut plan.routing.scratch, from, dst, n * 2),
+                None => tap_track(mut plan, ready, slot, frame, dst, n),
+            }
+        } else {
+            run_op(
+                mut plan.routing.ops[k],
+                mut plan.routing.scratch,
+                mut plan.routing.delays,
+                spare,
+                n,
+            )
+        }
+    }
+    // A history write must see this block's final input, even on a back edge.
+    for i in 0u64 .. list.len(plan.routing.feedback) {
+        let k = plan.routing.feedback[i]
+        let from = plan.routing.ops[k].a
+        delayed(
+            mut plan.routing.ops[k],
+            mut plan.routing.delays,
+            mut plan.routing.scratch,
+            from,
+            spare,
+            n,
+        )
+    }
+    let out = plan.routing.out
+    list.copy_from_slice(mut plan.mixer.bus, 0, list.slice(plan.routing.scratch, out, out + n * 2))
 }
 
 pub type Build: send {
