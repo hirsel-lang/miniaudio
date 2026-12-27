@@ -331,15 +331,24 @@ fn render_track(
     to: u64,
     n: u64,
 ) noalloc {
+    let ramped = order.min(n, order.max(track.gain.remaining, track.pan.remaining))
     if input.format.channels == 2 {
         fetch(mut track, input, ready, slot, frame, mut pair, 0, n)
     } else {
         fetch(mut track, input, ready, slot, frame, mut scratch.line, HRTF_TAPS, n)
+        if !input.spatial && ramped == 0 {
+            if !track.muted {
+                let gain = track.gain.value
+                let (l, r) = sides(track.pan.value)
+                dsp.pan(scratch.line, HRTF_TAPS, mut bus, to, n, (gain, gain), (l, r))
+            }
+            return
+        }
         let heard = !input.spatial || voice.active
-        list.fill_slice(
+        dsp.clear(
             mut pair,
             0,
-            dsp.STRIDE,
+            n,
             if heard {
                 -0.0f32
             } else {
@@ -347,12 +356,11 @@ fn render_track(
             },
         )
         if !input.spatial {
-            dsp.pan(scratch.line, HRTF_TAPS, mut pair, 0, n, 1.0, 1.0, 1.0)
+            dsp.pan(scratch.line, HRTF_TAPS, mut pair, 0, n, (1.0, 1.0), (1.0, 1.0))
         } else if voice.active {
             spatialize(mut voice, mut scratch, track.fade, mut pair, n)
         }
     }
-    let ramped = order.min(n, order.max(track.gain.remaining, track.pan.remaining))
     for i in 0u64 .. ramped {
         let gain = advance(mut track.gain)
         let (l, r) = sides(advance(mut track.pan))
@@ -377,7 +385,7 @@ fn render_block(mut plan: Plan, ready: List[Ready], frame: u64, n: u64) noalloc 
     if list.len(plan.routing.ops) > 0 {
         process(mut plan, ready, frame, n)
     } else {
-        list.fill_slice(mut plan.mixer.bus, 0, dsp.STRIDE, 0.0f32)
+        dsp.clear(mut plan.mixer.bus, 0, n, 0.0f32)
         for slot in 0u64 .. list.len(plan.tracks) {
             render_track(
                 mut plan.tracks[slot],

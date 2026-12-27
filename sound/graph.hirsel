@@ -362,7 +362,7 @@ fn tap_track(mut plan: Plan, ready: List[Ready], slot: u64, frame: u64, to: u64,
     } else {
         -0.0f32
     }
-    list.fill_slice(mut plan.routing.scratch, to, dsp.STRIDE, blank)
+    dsp.clear(mut plan.routing.scratch, to, n, blank)
     render_track(
         mut plan.tracks[slot],
         mut plan.mixer.voices[slot],

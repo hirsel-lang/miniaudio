@@ -351,9 +351,8 @@ fn spatialize(mut v: Voice, mut scratch: Scratch, fade: f32, mut bus: List[f32],
         mut bus,
         eased * 2,
         n - eased,
-        v.current_l,
-        v.current_r,
-        v.gain,
+        (v.current_l, v.current_r),
+        (v.gain, v.gain),
     )
 }
 
@@ -392,7 +391,7 @@ fn render_into(
             dsp.load(list.slice(stereo, done * 8, end * 8), mut mixer.bus, 0)
         } else {
             // Adding to negative zero keeps every bit of the voice, including its zero signs.
-            list.fill_slice(mut mixer.bus, 0, dsp.STRIDE, -0.0f32)
+            dsp.clear(mut mixer.bus, 0, count, -0.0f32)
         }
         spatialize(mut mixer.voices[voice_id], mut mixer.scratch, fade, mut mixer.bus, count)
         dsp.store(mixer.bus, mut stereo, done * 8, count * 2)

@@ -64,19 +64,25 @@ pub fn store(src: List[f32], mut dst: Bytes, to: u64, n: u64) noalloc {
     }
 }
 
-/// Adds a mono line to stereo frames: line * (l, r) * gain.
+/// Sets every float of a stereo block that a vector loop over n frames can touch.
+pub fn clear(mut blocks: List[f32], at: u64, n: u64, v: f32) noalloc {
+    list.fill_slice(mut blocks, at, (n + 7) / 8 * 16, v)
+}
+
+/// Adds a mono line to stereo frames: line * first * second, each a (left, right) gain.
 pub fn pan(
     line: List[f32],
     from: u64,
     mut bus: List[f32],
     to: u64,
     n: u64,
-    l: f32,
-    r: f32,
-    gain: f32,
+    first: (f32, f32),
+    second: (f32, f32),
 ) noalloc {
+    let (l, r) = first
+    let (u, v) = second
     let sides: F8 = simd.from([l, r, l, r, l, r, l, r])
-    let level: F8 = simd.splat(gain)
+    let level: F8 = simd.from([u, v, u, v, u, v, u, v])
     for i in 0u64 .. (n + 7) / 8 {
         let q = to + i * 16
         let x: F8 = list.lanes(line, from + i * 8)
