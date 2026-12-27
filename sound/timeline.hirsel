@@ -61,6 +61,22 @@ type Track: send {
     fade: f32,
 }
 
+/// Where a track's next n frames go: from byte to on, times send, added or written over.
+type Spot {
+    slot: u64,
+    frame: u64,
+    to: u64,
+    n: u64,
+    send: f32,
+    add: bool,
+}
+
+/// Blocks a track passes through when it cannot render in place.
+type Desk: send {
+    source: Bytes,
+    pair: Bytes,
+}
+
 pub opaque type Plan: send {
     publication: Publication,
     cursor: u64,
@@ -68,8 +84,7 @@ pub opaque type Plan: send {
     inputs: List[Input],
     tracks: List[Track],
     routing: Routing,
-    source: Bytes,
-    pair: Bytes,
+    desk: Desk,
     max_events: u64,
     max_windows: u64,
 }
@@ -150,8 +165,7 @@ pub fn prepare(
         inputs: take inputs,
         tracks: take tracks,
         routing: direct(),
-        source: list.filled(dsp.STRIDE, 0u8),
-        pair: list.filled(dsp.STRIDE, 0u8),
+        desk: Desk(source: list.filled(dsp.STRIDE, 0u8), pair: list.filled(dsp.STRIDE, 0u8)),
         max_events: max_events,
         max_windows: max_windows,
     ))
@@ -282,12 +296,12 @@ fn locate(
     match input.source {
         Clip(pcm: pcm, looping: looping) => {
             let at = track.position
-            let size = list.len(pcm) / width
-            if size - at < n {
+            let end = (at + n) * width
+            if end > list.len(pcm) {
                 return None
             }
             track.position = at + n
-            if at + n == size {
+            if end == list.len(pcm) {
                 track.position = 0
                 track.playing = looping
             }
@@ -341,7 +355,7 @@ fn gather(
                 }
             },
             Stream => {
-                if track.window == list.len(ready) || ready[track.window].slot != slot {
+                if track.window >= list.len(ready) || ready[track.window].slot != slot {
                     break
                 }
                 let w = ready[track.window]
@@ -369,96 +383,51 @@ fn gather(
     list.fill_slice(mut dst, done * width, (n - done) * width, 0u8)
 }
 
-/// Adds the track's next n frames times send to the stereo frames of out at to, or writes them
-/// over it. Only a track that direct_send accepts takes a send other than 1.
+/// Renders the track's next frames. Only a track that direct_send accepts takes a send other than 1.
 fn render_track(
     mut track: Track,
-    mut voice: Voice,
+    mut mixer: Mixer,
     input: Input,
     ready: List[Ready],
-    slot: u64,
-    frame: u64,
-    mut line: Bytes,
-    mut fan: dsp.Fan,
-    mut scratch: Bytes,
-    mut pair: Bytes,
+    mut desk: Desk,
     mut out: Bytes,
-    to: u64,
-    n: u64,
-    send: f32,
-    add: bool,
+    at: Spot,
 ) noalloc {
-    let size = n * input.format.channels * 4
-    let place = locate(mut track, input, ready, slot, frame, n)
-    if let Some(at) = place {
-        match input.source {
-            Clip(pcm: pcm, looping: _) => {
-                let run = list.slice(pcm, at, at + size)
-                mix(
-                    mut track,
-                    mut voice,
-                    input,
-                    run,
-                    mut line,
-                    mut fan,
-                    mut pair,
-                    mut out,
-                    to,
-                    n,
-                    send,
-                    add,
-                )
-            },
-            Stream => {
-                let run = list.slice(ready[track.window].pcm, at, at + size)
-                mix(
-                    mut track,
-                    mut voice,
-                    input,
-                    run,
-                    mut line,
-                    mut fan,
-                    mut pair,
-                    mut out,
-                    to,
-                    n,
-                    send,
-                    add,
-                )
-            },
-        }
-        return
+    let size = at.n * input.format.channels * 4
+    let run = match locate(mut track, input, ready, at.slot, at.frame, at.n) {
+        Some(from) => match input.source {
+            Clip(pcm: pcm, looping: _) => list.slice(pcm, from, from + size),
+            Stream => list.slice(ready[track.window].pcm, from, from + size),
+        },
+        None => {
+            gather(mut track, input, ready, at.slot, at.frame, mut desk.source, at.n)
+            list.slice(desk.source, 0, size)
+        },
     }
-    gather(mut track, input, ready, slot, frame, mut scratch, n)
-    let run = list.slice(scratch, 0, size)
-    mix(mut track, mut voice, input, run, mut line, mut fan, mut pair, mut out, to, n, send, add)
+    if input.spatial {
+        place_track(mut mixer, at.slot, track.fade, run, mut desk.pair)
+        fade(mut track, list.slice(desk.pair, 0, at.n * 8), 2, mut out, at)
+    } else {
+        fade(mut track, run, input.format.channels, mut out, at)
+    }
 }
 
-/// Places n source frames at the track's gain and pan, times send, among the frames of out at to.
-fn mix(
-    mut track: Track,
-    mut voice: Voice,
-    input: Input,
-    source: Bytes,
-    mut line: Bytes,
-    mut fan: dsp.Fan,
-    mut pair: Bytes,
-    mut out: Bytes,
-    to: u64,
-    n: u64,
-    send: f32,
-    add: bool,
-) noalloc {
-    if !input.spatial {
-        fade(mut track, source, input.format.channels, mut out, to, n, send, add)
-        return
-    }
-    if voice.active {
-        spatialize(mut voice, mut line, mut fan, track.fade, source, mut pair, 0, false)
+/// Spatializes mono frames into a stereo block, silent for an inactive voice.
+fn place_track(mut mixer: Mixer, slot: u64, fade: f32, mono: Bytes, mut pair: Bytes) noalloc {
+    if mixer.voices[slot].active {
+        spatialize(
+            mut mixer.voices[slot],
+            mut mixer.line,
+            mut mixer.fan,
+            fade,
+            mono,
+            mut pair,
+            0,
+            false,
+        )
     } else {
-        list.fill_slice(mut pair, 0, n * 8, 0u8)
+        list.fill_slice(mut pair, 0, list.len(mono) * 2, 0u8)
     }
-    fade(mut track, pair, 2, mut out, to, n, send, add)
 }
 
 /// Tells whether a track can render straight into a bus. A muted track still adds zeros there, and
@@ -467,46 +436,52 @@ fn direct_send(track: Track, input: Input) -> bool noalloc {
     !track.muted && (input.spatial || input.format.channels == 2)
 }
 
-fn fade(
-    mut track: Track,
-    source: Bytes,
-    channels: u64,
-    mut out: Bytes,
-    to: u64,
-    n: u64,
-    send: f32,
-    add: bool,
-) noalloc {
-    let ramped = order.min(n, order.max(track.gain.remaining, track.pan.remaining))
-    for i in 0u64 .. ramped {
+/// Places source frames at the track's gain and pan.
+fn fade(mut track: Track, source: Bytes, channels: u64, mut out: Bytes, at: Spot) noalloc {
+    if channels == 1 || track.muted || track.gain.remaining > 0 || track.pan.remaining > 0 {
+        ramped(mut track, source, channels, mut out, at)
+    } else {
+        let pan = sides(track.pan.value)
+        dsp.level(source, mut out, at.to, track.gain.value, pan, at.send, at.add)
+    }
+}
+
+/// Places source frames while moving the gain and pan ramps, then the rest at their targets.
+fn ramped(mut track: Track, source: Bytes, channels: u64, mut out: Bytes, at: Spot) noalloc {
+    let width = channels * 4
+    let count = order.min(at.n, order.max(track.gain.remaining, track.pan.remaining))
+    for i in 0u64 .. count {
         let gain = advance(mut track.gain)
         let (l, r) = sides(advance(mut track.pan))
         if !track.muted {
-            let at = i * channels * 4
-            let q = to + i * 8
-            dsp.put(mut out, q, read_pcm(source, at) * gain * l * send, add)
-            let right = read_pcm(source, at + channels * 4 - 4)
-            dsp.put(mut out, q + 4, right * gain * r * send, add)
+            let q = at.to + i * 8
+            dsp.put(mut out, q, read_pcm(source, i * width) * gain * l * at.send, at.add)
+            let right = read_pcm(source, i * width + width - 4)
+            dsp.put(mut out, q + 4, right * gain * r * at.send, at.add)
         }
     }
     if track.muted {
-        if !add {
-            list.fill_slice(mut out, to, n * 8, 0u8)
+        if !at.add {
+            list.fill_slice(mut out, at.to, at.n * 8, 0u8)
         }
         return
     }
     let gain = track.gain.value
-    let (l, r) = sides(track.pan.value)
-    let rest = list.slice(source, ramped * channels * 4, n * channels * 4)
+    let pan = sides(track.pan.value)
+    let rest = list.slice(source, count * width, at.n * width)
     if channels == 1 {
-        dsp.pan(rest, mut out, to + ramped * 8, (gain, gain), (l, r), add)
+        dsp.pan(rest, mut out, at.to + count * 8, (gain, gain), pan, at.add)
     } else {
-        dsp.level(rest, mut out, to + ramped * 8, gain, (l, r), send, add)
+        dsp.level(rest, mut out, at.to + count * 8, gain, pan, at.send, at.add)
     }
 }
 
 fn sides(pan: f32) -> (f32, f32) noalloc {
-    (1.0 - std.float.max_f32(0.0, pan), 1.0 + std.float.min_f32(0.0, pan))
+    if float.gt(pan, 0.0) {
+        (1.0 - pan, 1.0)
+    } else {
+        (1.0, 1.0 + pan)
+    }
 }
 
 /// Renders n frames, during which no event lands, over the stereo frames of out at to.
@@ -525,20 +500,12 @@ fn render_block(
         for slot in 0u64 .. list.len(plan.tracks) {
             render_track(
                 mut plan.tracks[slot],
-                mut plan.mixer.voices[slot],
+                mut plan.mixer,
                 plan.inputs[slot],
                 ready,
-                slot,
-                frame,
-                mut plan.mixer.line,
-                mut plan.mixer.fan,
-                mut plan.source,
-                mut plan.pair,
+                mut plan.desk,
                 mut out,
-                to,
-                n,
-                1.0,
-                true,
+                Spot(slot: slot, frame: frame, to: to, n: n, send: 1.0, add: true),
             )
         }
     }
@@ -557,11 +524,13 @@ pub fn render(
     offset: u64,
 ) -> Result[u64, Error] noalloc {
     validate(plan, span, events, ready, offset, list.len(out) / 8)?
-    let mut window = 0u64
-    for slot in 0u64 .. list.len(plan.tracks) {
-        plan.tracks[slot].window = window
-        while window < list.len(ready) && ready[window].slot == slot {
-            window += 1
+    if list.len(ready) > 0 {
+        let mut window = 0u64
+        for slot in 0u64 .. list.len(plan.tracks) {
+            plan.tracks[slot].window = window
+            while window < list.len(ready) && ready[window].slot == slot {
+                window += 1
+            }
         }
     }
     let mut event = 0u64

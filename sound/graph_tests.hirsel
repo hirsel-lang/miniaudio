@@ -62,6 +62,15 @@ fn law_graph_impulse_alignment_and_feedback() -> Result[(), sound.Error] {
             build([Parallel(a: 1, b: 2), Tap(0), Processing(input: 1, frames: 977)], 2, 1954)?,
             blocks,
         )?
+        // A closing Tap adds to what a delay or an echo left in the output block.
+        let delayed = impulse(
+            build([Bus(a: 1, b: 3), Processing(input: 2, frames: 977), Tap(0), Tap(0)], 2, 977)?,
+            blocks,
+        )?
+        let held = impulse(
+            build([Bus(a: 1, b: 2), Tap(0), Feedback(input: 0, frames: 1)], 2, 1)?,
+            blocks,
+        )?
         let mut tail = 0.0f32
         for i in 0u64 .. 1999u64 {
             let expected = if i == 127 {
@@ -80,6 +89,18 @@ fn law_graph_impulse_alignment_and_feedback() -> Result[(), sound.Error] {
                 } else {
                     0.0f32
                 }
+                let echo = if i == 127 || i == 1104 {
+                    1.0f32
+                } else {
+                    0.0f32
+                }
+                let hold = if i >= 127 {
+                    1.0f32
+                } else {
+                    0.0f32
+                }
+                assert(float.eq(read_f32_le(delayed, i * 2 + ch), echo))
+                assert(float.eq(read_f32_le(held, i * 2 + ch), hold))
                 assert(float.eq(read_f32_le(dry, i * 2 + ch), aligned))
                 assert(float.eq(read_f32_le(signal, i * 2 + ch), expected))
                 assert(float.eq(read_f32_le(feedback, i * 2 + ch), tail))
