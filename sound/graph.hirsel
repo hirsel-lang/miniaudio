@@ -18,10 +18,20 @@ pub type GraphCost {
     latency: u64
 }
 
+/// A node to run. A Bus adds b * gain to a.
+type Step {
+    id: u64,
+    node: Node,
+    a: u64,
+    b: u64,
+    gain: f32,
+}
+
 type Op {
     node: Node,
     a: u64,
     b: u64,
+    gain: f32,
     dst: u64,
     start: u64,
     end: u64,
@@ -149,32 +159,65 @@ fn schedule(nodes: List[Node], out: u64, tracks: u64) -> Result[List[u64], Error
     Ok(take order)
 }
 
-fn slots(
-    nodes: List[Node],
-    sequence: List[u64],
-    out: u64,
-    limit: u64,
-) -> Result[(List[u64], u64), Error] {
+/// Lists the nodes to run in order. A Bus applies the gain of a Scale that only it reads.
+fn steps(nodes: List[Node], sequence: List[u64], out: u64) -> List[Step] {
     let n = list.len(nodes)
+    let mut readers = list.filled(n, 0u64)
+    readers[out] = 1
+    for i in 0u64 .. n {
+        let (a, b) = edges(nodes[i], i)
+        readers[a] += 1
+        readers[b] += 1
+    }
+    let mut folded = list.filled(n, false)
+    let mut lowered: List[Step] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let node = nodes[i]
+        let (a, b) = edges(node, i)
+        let mut step = Step(id: i, node: node, a: a, b: b, gain: 1.0)
+        if let Bus(a: _, b: _) = node {
+            for (scaled, other) in [(b, a), (a, b)] {
+                if let Scale(
+                    input: input,
+                    gain: gain,
+                ) = nodes[scaled] && readers[scaled] == 1 && !folded[b] {
+                    folded[scaled] = true
+                    step.a = other
+                    step.b = input
+                    step.gain = gain
+                }
+            }
+        }
+        list.push(mut lowered, step)
+    }
+    let mut result: List[Step] = list.with_capacity(n)
+    for i in sequence {
+        if !folded[i] {
+            list.push(mut result, lowered[i])
+        }
+    }
+    take result
+}
+
+fn slots(steps: List[Step], n: u64, out: u64, limit: u64) -> Result[(List[u64], u64), Error] {
     let mut last: List[u64] = list.new()
     list.fill(mut last, n, 0)
     last[out] = n
-    for k in 0u64 .. n {
-        let i = sequence[k]
-        let (a, b) = edges(nodes[i], i)
-        let until = if history(nodes[i]) {
+    for k in 0u64 .. list.len(steps) {
+        let step = steps[k]
+        let until = if history(step.node) {
             n
         } else {
             k
         }
-        last[a] = order.max(last[a], until)
-        last[b] = order.max(last[b], until)
+        last[step.a] = order.max(last[step.a], until)
+        last[step.b] = order.max(last[step.b], until)
     }
     let mut expires: List[u64] = list.new()
     let mut assigned: List[u64] = list.new()
     list.fill(mut assigned, n, 0)
-    for k in 0u64 .. n {
-        let i = sequence[k]
+    for k in 0u64 .. list.len(steps) {
+        let i = steps[k].id
         let mut j = 0u64
         while j < list.len(expires) && expires[j] > k {
             j += 1
@@ -230,15 +273,15 @@ pub fn route(
         return Error(BadArg)
     }
     let schedule_order = schedule(nodes, out, list.len(plan.tracks))?
-    let (assigned, count) = slots(nodes, schedule_order, out, bounds.scratch_pairs)?
+    let work = steps(nodes, schedule_order, out)
+    let (assigned, count) = slots(work, n, out, bounds.scratch_pairs)?
     let mut latency: List[u64] = list.new()
     list.fill(mut latency, n, 0)
     let mut graph = direct()
     graph.out = assigned[out] * dsp.STRIDE
     let mut total = 0u64
-    for i in schedule_order {
-        let node = nodes[i]
-        let (a, b) = edges(node, i)
+    for step in work {
+        let Step(id: i, node: node, a: a, b: b, gain: gain) = step
         let mut delay_a = true
         let mut frames = 0u64
         let mut path = latency[a]
@@ -279,6 +322,7 @@ pub fn route(
                 node: node,
                 a: assigned[a] * dsp.STRIDE,
                 b: assigned[b] * dsp.STRIDE,
+                gain: gain,
                 dst: assigned[i] * dsp.STRIDE,
                 start: total,
                 end: total + frames,
@@ -342,7 +386,7 @@ fn run_op(mut op: Op, mut scratch: List[f32], mut delays: List[f32], spare: u64,
             delayed(mut op, mut delays, mut scratch, from, to, n)
         },
         Parallel(a: _, b: _) | Bus(a: _, b: _) => if still {
-            dsp.sum(mut scratch, op.a, op.b, op.dst, n)
+            dsp.sum(mut scratch, op.a, op.b, op.dst, n, op.gain)
         } else {
             let (late, prompt) = if op.delay_a {
                 (op.a, op.b)
@@ -350,7 +394,7 @@ fn run_op(mut op: Op, mut scratch: List[f32], mut delays: List[f32], spare: u64,
                 (op.b, op.a)
             }
             delayed(mut op, mut delays, mut scratch, late, spare, n)
-            dsp.sum(mut scratch, spare, prompt, op.dst, n)
+            dsp.sum(mut scratch, spare, prompt, op.dst, n, op.gain)
         },
     }
 }

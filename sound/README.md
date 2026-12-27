@@ -174,10 +174,11 @@ rejects more than 1,024 nodes, unreachable nodes, bad references and cycles
 that remain after removing feedback writes. Invalid graphs return `BadArg`.
 The supplied bounds cover live scratch pairs and total delay pairs, including
 compensation. The latter has a hard ceiling of 16,777,216. Exceeding storage
-returns `OutOfRange`. A scratch pair stores one stereo block of up to 480
-frames, about 4 KiB. These counts exclude the original plan, one block per
-voice tapped more than once, one spare block, operation descriptors and
-preparation workspace. `graph_cost` reports
+returns `OutOfRange`. A `Scale` that only one `Bus` reads needs no
+scratch pair of its own. A scratch pair stores one stereo block of up to
+480 frames, about 4 KiB. These counts exclude the original plan, one
+block per voice tapped more than once, one spare block, operation
+descriptors and preparation workspace. `graph_cost` reports
 the allocated pairs and output processing latency. It does not bound the
 wall-clock time of a call.
 

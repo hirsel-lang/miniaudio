@@ -132,7 +132,9 @@ pub fn scale(mut blocks: List[f32], from: u64, to: u64, n: u64, gain: f32) noall
     }
 }
 
-pub fn sum(mut blocks: List[f32], a: u64, b: u64, to: u64, n: u64) noalloc {
+/// Writes a + b * gain.
+pub fn sum(mut blocks: List[f32], a: u64, b: u64, to: u64, n: u64, gain: f32) noalloc {
+    let volume: F8 = simd.splat(gain)
     for i in 0u64 .. (n + 7) / 8 {
         let p = a + i * 16
         let o = b + i * 16
@@ -141,8 +143,8 @@ pub fn sum(mut blocks: List[f32], a: u64, b: u64, to: u64, n: u64) noalloc {
         let x1: F8 = list.lanes(blocks, p + 8)
         let y0: F8 = list.lanes(blocks, o)
         let y1: F8 = list.lanes(blocks, o + 8)
-        list.set_lanes(mut blocks, q, simd.add(x0, y0))
-        list.set_lanes(mut blocks, q + 8, simd.add(x1, y1))
+        list.set_lanes(mut blocks, q, simd.add(x0, simd.mul(y0, volume)))
+        list.set_lanes(mut blocks, q + 8, simd.add(x1, simd.mul(y1, volume)))
     }
 }
 
