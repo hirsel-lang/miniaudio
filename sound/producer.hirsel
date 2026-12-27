@@ -79,8 +79,7 @@ pub opaque type Producer: send {
     rejected: u64,
     late: u64,
     phase: u64,
-    previous: (f32, f32),
-    current: (f32, f32),
+    /// The two source frames before the next block, then room for the longest block.
     scratch: Bytes,
     traces: List[Trace],
     next_trace: u64,
@@ -112,7 +111,7 @@ pub fn producer(take plan: Plan, device: DeviceClock, settings: Policy) -> Resul
         return Error(BadArg)
     }
     let mut scratch: Bytes = list.new()
-    list.fill(mut scratch, 8 * ((QUANTUM * SAMPLE_RATE + device.rate - 1) / device.rate), 0)
+    list.fill(mut scratch, 8 * (2 + (QUANTUM * SAMPLE_RATE + device.rate - 1) / device.rate), 0)
     let cap = plan.max_events
     Ok(Producer(
         plan: take plan,
@@ -129,8 +128,6 @@ pub fn producer(take plan: Plan, device: DeviceClock, settings: Policy) -> Resul
         rejected: 0,
         late: 0,
         phase: 0,
-        previous: (0.0, 0.0),
-        current: (0.0, 0.0),
         scratch: take scratch,
         traces: list.with_capacity(settings.trace_entries),
         next_trace: 0,
@@ -316,35 +313,73 @@ pub fn enqueue(mut p: Producer, event: Event) -> Result[(), Error] noalloc {
     Ok(())
 }
 
+/// Interpolates the block in scratch from the source rate to the device's.
 fn convert(mut p: Producer, mut dst: Bytes, frames: u64) noalloc {
     let device = p.clock.rate
-    let rate: f32 = float.from_int(device)
+    let rate: Simd[f32, 4] = simd.splat(float.from_int(device))
     let mut phase = p.phase
-    let (a0, b0) = p.previous
-    let (x0, y0) = p.current
-    let mut a = a0
-    let mut b = b0
-    let mut x = x0
-    let mut y = y0
     let mut at = 0u64
-    for i in 0u64 .. frames {
-        phase += SAMPLE_RATE
-        while phase >= device {
-            phase -= device
-            a = x
-            b = y
-            x = read_pcm(p.scratch, at)
-            y = read_pcm(p.scratch, at + 4)
-            at += 8
-        }
+    for i in 0u64 .. frames / 4 {
+        let (p0, e0) = advance_source(phase, at, device)
+        let (p1, e1) = advance_source(p0, e0, device)
+        let (p2, e2) = advance_source(p1, e1, device)
+        let (p3, e3) = advance_source(p2, e2, device)
+        phase = p3
+        at = e3
+        let q = i * 32
+        let s0 = simd.from_bits(
+            (simd.cast((list.lanes(p.scratch, e0) : Simd[u8, 16])) : Simd[u32, 4]),
+        )
+        let s1 = simd.from_bits(
+            (simd.cast((list.lanes(p.scratch, e1) : Simd[u8, 16])) : Simd[u32, 4]),
+        )
+        let s2 = simd.from_bits(
+            (simd.cast((list.lanes(p.scratch, e2) : Simd[u8, 16])) : Simd[u32, 4]),
+        )
+        let s3 = simd.from_bits(
+            (simd.cast((list.lanes(p.scratch, e3) : Simd[u8, 16])) : Simd[u32, 4]),
+        )
+        let parts: Simd[
+            i32,
+            4,
+        ] = simd.from([int.truncate(p0), int.truncate(p1), int.truncate(p2), int.truncate(p3)])
+        let t = simd.div((simd.from_int(parts) : Simd[f32, 4]), rate)
+        let a0 = simd.shuffle(s0, s1, [0, 1, 4, 5])
+        let x0 = simd.shuffle(s0, s1, [2, 3, 6, 7])
+        let a1 = simd.shuffle(s2, s3, [0, 1, 4, 5])
+        let x1 = simd.shuffle(s2, s3, [2, 3, 6, 7])
+        let t0 = simd.shuffle(t, t, [0, 0, 1, 1])
+        let t1 = simd.shuffle(t, t, [2, 2, 3, 3])
+        let y0 = simd.add(a0, simd.mul(simd.sub(x0, a0), t0))
+        let y1 = simd.add(a1, simd.mul(simd.sub(x1, a1), t1))
+        list.set_lanes(mut dst, q, (simd.cast(simd.to_bits(y0)) : Simd[u8, 16]))
+        list.set_lanes(mut dst, q + 16, (simd.cast(simd.to_bits(y1)) : Simd[u8, 16]))
+    }
+    for i in frames / 4 * 4 .. frames {
+        let (next, e) = advance_source(phase, at, device)
+        phase = next
+        at = e
         let part: f32 = float.from_int(phase)
-        let t = part / rate
-        write_pcm(mut dst, i * 8, a + (x - a) * t)
-        write_pcm(mut dst, i * 8 + 4, b + (y - b) * t)
+        let t = part / float.from_int(device)
+        for k in 0u64 .. 2 {
+            let a = read_pcm(p.scratch, at + k * 4)
+            let x = read_pcm(p.scratch, at + 8 + k * 4)
+            write_pcm(mut dst, i * 8 + k * 4, a + (x - a) * t)
+        }
     }
     p.phase = phase
-    p.previous = (a, b)
-    p.current = (x, y)
+    list.copy_within(mut p.scratch, at, 0, 16)
+}
+
+/// Steps one device frame: the new phase, and where the source frame behind it starts.
+fn advance_source(phase: u64, at: u64, device: u64) -> (u64, u64) noalloc {
+    let mut rest = phase + SAMPLE_RATE
+    let mut e = at
+    while rest >= device {
+        rest -= device
+        e += 8
+    }
+    (rest, e)
 }
 
 /// Produce one device block or advance over already-silent hardware time.
@@ -402,7 +437,7 @@ pub fn produce(
     if p.clock.rate == SAMPLE_RATE {
         let _ = render(mut p.plan, span, list.slice(p.events, 0, n), ready, mut dst, 0)?
     } else {
-        let _ = render(mut p.plan, span, list.slice(p.events, 0, n), ready, mut p.scratch, 0)?
+        let _ = render(mut p.plan, span, list.slice(p.events, 0, n), ready, mut p.scratch, 2)?
         convert(mut p, mut dst, frames)
     }
     if n > 0 {

@@ -1,175 +1,193 @@
-//! Block DSP over packed f32 scratch: PCM copies, panning, biquads, FIR and reverb.
+//! Block DSP over little-endian f32 PCM: panning, biquads, FIR and reverb.
+//!
+//! Vector loops load and shuffle first, then compute, then store. The compiler runs such a loop
+//! eight lanes at a time where the machine can.
 
 pub const TAPS: u64 = 128
 
 /// Frames rendered at a time. Longer requests run as several blocks.
 pub const BLOCK: u64 = 480
 
-/// Vector loops round a block up to whole vectors, so scratch keeps spare frames.
-pub const ROOM: u64 = BLOCK + 16
-
-/// Floats in one stereo block.
-pub const STRIDE: u64 = 2 * ROOM
+/// Bytes in one stereo block.
+pub const STRIDE: u64 = 8 * BLOCK
 
 type F4 = Simd[f32, 4]
 
 type F8 = Simd[f32, 8]
 
+type U8 = Simd[u32, 8]
+
+type B32 = Simd[u8, 32]
+
 pub fn silence(n: u64) -> List[f32] {
     list.filled(n, 0.0f32)
 }
 
-pub fn load(src: Bytes, mut dst: List[f32], to: u64) noalloc {
-    let n = list.len(src) / 4
-    for i in 0u64 .. n / 16 {
-        let at = i * 16
-        let q = to + at
-        let low: Simd[u8, 32] = list.lanes(src, at * 4)
-        let high: Simd[u8, 32] = list.lanes(src, at * 4 + 32)
-        let x: F8 = simd.from_bits((simd.cast(low) : Simd[u32, 8]))
-        let y: F8 = simd.from_bits((simd.cast(high) : Simd[u32, 8]))
-        list.set_lanes(mut dst, q, x)
-        list.set_lanes(mut dst, q + 8, y)
-    }
-    for i in n / 16 * 16 .. n {
-        dst[to + i] = float.from_bits32(list.word_le(src, i * 4))
-    }
-}
-
-pub fn store(src: List[f32], mut dst: Bytes, to: u64, n: u64) noalloc {
-    for i in 0u64 .. n / 16 {
-        let at = i * 16
-        let q = to + at * 4
-        let x: F8 = list.lanes(src, at)
-        let y: F8 = list.lanes(src, at + 8)
-        list.set_lanes(mut dst, q, (simd.cast(simd.to_bits(x)) : Simd[u8, 32]))
-        list.set_lanes(mut dst, q + 32, (simd.cast(simd.to_bits(y)) : Simd[u8, 32]))
-    }
-    for i in n / 16 * 16 .. n {
-        list.set_word_le(mut dst, to + i * 4, float.to_bits32(src[i]))
-    }
-}
-
-/// Sets every float of a stereo block that a vector loop over n frames can touch.
-pub fn clear(mut blocks: List[f32], at: u64, n: u64, v: f32) noalloc {
-    list.fill_slice(mut blocks, at, (n + 15) / 16 * 32, v)
-}
-
-/// Adds a mono line to stereo frames: line * first * second, each a (left, right) gain.
+/// Mono samples times first times second, each a (left, right) gain, added to the stereo frames
+/// at to or written over them.
 pub fn pan(
-    line: List[f32],
-    from: u64,
-    mut bus: List[f32],
+    mono: Bytes,
+    mut out: Bytes,
     to: u64,
-    n: u64,
     first: (f32, f32),
     second: (f32, f32),
+    add: bool,
 ) noalloc {
     let (l, r) = first
     let (u, v) = second
     let sides: F8 = simd.from([l, r, l, r, l, r, l, r])
     let level: F8 = simd.from([u, v, u, v, u, v, u, v])
-    for i in 0u64 .. (n + 7) / 8 {
-        let q = to + i * 16
-        let x: F8 = list.lanes(line, from + i * 8)
-        let a: F8 = list.lanes(bus, q)
-        let b: F8 = list.lanes(bus, q + 8)
-        let y = simd.mul(simd.mul(simd.shuffle(x, x, [0, 0, 1, 1, 2, 2, 3, 3]), sides), level)
-        let z = simd.mul(simd.mul(simd.shuffle(x, x, [4, 4, 5, 5, 6, 6, 7, 7]), sides), level)
-        list.set_lanes(mut bus, q, simd.add(a, y))
-        list.set_lanes(mut bus, q + 8, simd.add(b, z))
+    let n = list.len(mono) / 4
+    if add {
+        for i in 0u64 .. n / 8 {
+            let q = stride(to, i)
+            let x = simd.from_bits((simd.cast((list.lanes(mono, i * 32) : B32)) : U8))
+            let x0 = simd.shuffle(x, x, [0, 0, 1, 1, 2, 2, 3, 3])
+            let x1 = simd.shuffle(x, x, [4, 4, 5, 5, 6, 6, 7, 7])
+            let a0 = simd.from_bits((simd.cast((list.lanes(out, q) : B32)) : U8))
+            let a1 = simd.from_bits((simd.cast((list.lanes(out, q + 32) : B32)) : U8))
+            let y0 = simd.add(a0, simd.mul(simd.mul(x0, sides), level))
+            let y1 = simd.add(a1, simd.mul(simd.mul(x1, sides), level))
+            list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
+            list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
+        }
+    } else {
+        for i in 0u64 .. n / 8 {
+            let q = stride(to, i)
+            let x = simd.from_bits((simd.cast((list.lanes(mono, i * 32) : B32)) : U8))
+            let x0 = simd.shuffle(x, x, [0, 0, 1, 1, 2, 2, 3, 3])
+            let x1 = simd.shuffle(x, x, [4, 4, 5, 5, 6, 6, 7, 7])
+            let _: B32 = list.lanes(out, q + 32)
+            let y0 = simd.mul(simd.mul(x0, sides), level)
+            let y1 = simd.mul(simd.mul(x1, sides), level)
+            list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
+            list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
+        }
+    }
+    for i in n / 8 * 8 .. n {
+        let x = float.from_bits32(list.word_le(mono, i * 4))
+        let q = to + i * 8
+        put(mut out, q, x * l * u, add)
+        put(mut out, q + 4, x * r * v, add)
     }
 }
 
-/// Adds stereo frames to stereo frames: pair * gain * (l, r).
-pub fn level(
-    pair: List[f32],
-    from: u64,
-    mut bus: List[f32],
-    to: u64,
-    n: u64,
-    gain: f32,
-    l: f32,
-    r: f32,
-) noalloc {
+/// The place i groups of eight stereo frames past to. Callers bound every access.
+fn stride(to: u64, i: u64) -> u64 noalloc {
+    int.wrapping_add(to, int.wrapping_mul(i, 64))
+}
+
+/// Adds a sample to the one at to, or writes it there.
+pub fn put(mut out: Bytes, to: u64, x: f32, add: bool) noalloc {
+    let y = if add {
+        float.from_bits32(list.word_le(out, to)) + x
+    } else {
+        x
+    }
+    list.set_word_le(mut out, to, float.to_bits32(y))
+}
+
+/// Stereo frames times gain times (l, r), added to the frames at to or written over them.
+pub fn level(pair: Bytes, mut out: Bytes, to: u64, gain: f32, l: f32, r: f32, add: bool) noalloc {
+    let volume: F8 = simd.splat(gain)
     let sides: F8 = simd.from([l, r, l, r, l, r, l, r])
-    let volume: F8 = simd.splat(gain)
-    for i in 0u64 .. (n + 7) / 8 {
-        let p = from + i * 16
-        let q = to + i * 16
-        let x0: F8 = list.lanes(pair, p)
-        let x1: F8 = list.lanes(pair, p + 8)
-        let y0: F8 = list.lanes(bus, q)
-        let y1: F8 = list.lanes(bus, q + 8)
-        list.set_lanes(mut bus, q, simd.add(y0, simd.mul(simd.mul(x0, volume), sides)))
-        list.set_lanes(mut bus, q + 8, simd.add(y1, simd.mul(simd.mul(x1, volume), sides)))
+    let n = list.len(pair) / 8
+    if add {
+        for i in 0u64 .. n / 8 {
+            let q = stride(to, i)
+            let x0 = simd.from_bits((simd.cast((list.lanes(pair, i * 64) : B32)) : U8))
+            let x1 = simd.from_bits((simd.cast((list.lanes(pair, i * 64 + 32) : B32)) : U8))
+            let a0 = simd.from_bits((simd.cast((list.lanes(out, q) : B32)) : U8))
+            let a1 = simd.from_bits((simd.cast((list.lanes(out, q + 32) : B32)) : U8))
+            let y0 = simd.add(a0, simd.mul(simd.mul(x0, volume), sides))
+            let y1 = simd.add(a1, simd.mul(simd.mul(x1, volume), sides))
+            list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
+            list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
+        }
+    } else {
+        for i in 0u64 .. n / 8 {
+            let q = stride(to, i)
+            let _: B32 = list.lanes(out, q + 32)
+            let x0 = simd.from_bits((simd.cast((list.lanes(pair, i * 64) : B32)) : U8))
+            let x1 = simd.from_bits((simd.cast((list.lanes(pair, i * 64 + 32) : B32)) : U8))
+            let y0 = simd.mul(simd.mul(x0, volume), sides)
+            let y1 = simd.mul(simd.mul(x1, volume), sides)
+            list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
+            list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
+        }
+    }
+    for i in n / 8 * 8 .. n {
+        let q = to + i * 8
+        put(mut out, q, float.from_bits32(list.word_le(pair, i * 8)) * gain * l, add)
+        put(mut out, q + 4, float.from_bits32(list.word_le(pair, i * 8 + 4)) * gain * r, add)
     }
 }
 
-pub fn scale(mut blocks: List[f32], from: u64, to: u64, n: u64, gain: f32) noalloc {
+/// Writes n stereo frames times gain. Whole vectors may write past them inside the block.
+pub fn scale(mut blocks: Bytes, from: u64, to: u64, n: u64, gain: f32) noalloc {
     let volume: F8 = simd.splat(gain)
     for i in 0u64 .. (n + 7) / 8 {
-        let p = from + i * 16
-        let q = to + i * 16
-        let x0: F8 = list.lanes(blocks, p)
-        let x1: F8 = list.lanes(blocks, p + 8)
-        list.set_lanes(mut blocks, q, simd.mul(x0, volume))
-        list.set_lanes(mut blocks, q + 8, simd.mul(x1, volume))
+        let p = stride(from, i)
+        let q = stride(to, i)
+        let _: B32 = list.lanes(blocks, q + 32)
+        let x0 = simd.from_bits((simd.cast((list.lanes(blocks, p) : B32)) : U8))
+        let x1 = simd.from_bits((simd.cast((list.lanes(blocks, p + 32) : B32)) : U8))
+        let y0 = simd.mul(x0, volume)
+        let y1 = simd.mul(x1, volume)
+        list.set_lanes(mut blocks, q, (simd.cast(simd.to_bits(y0)) : B32))
+        list.set_lanes(mut blocks, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
     }
 }
 
-/// Writes a + b * gain.
-pub fn sum(mut blocks: List[f32], a: u64, b: u64, to: u64, n: u64, gain: f32) noalloc {
+/// Writes a + b * gain. Whole vectors may write past the n frames inside the block.
+pub fn sum(mut blocks: Bytes, a: u64, b: u64, to: u64, n: u64, gain: f32) noalloc {
     let volume: F8 = simd.splat(gain)
     for i in 0u64 .. (n + 7) / 8 {
-        let p = a + i * 16
-        let o = b + i * 16
-        let q = to + i * 16
-        let x0: F8 = list.lanes(blocks, p)
-        let x1: F8 = list.lanes(blocks, p + 8)
-        let y0: F8 = list.lanes(blocks, o)
-        let y1: F8 = list.lanes(blocks, o + 8)
-        list.set_lanes(mut blocks, q, simd.add(x0, simd.mul(y0, volume)))
-        list.set_lanes(mut blocks, q + 8, simd.add(x1, simd.mul(y1, volume)))
+        let p = stride(a, i)
+        let o = stride(b, i)
+        let q = stride(to, i)
+        let _: B32 = list.lanes(blocks, q + 32)
+        let x0 = simd.from_bits((simd.cast((list.lanes(blocks, p) : B32)) : U8))
+        let x1 = simd.from_bits((simd.cast((list.lanes(blocks, p + 32) : B32)) : U8))
+        let a0 = simd.from_bits((simd.cast((list.lanes(blocks, o) : B32)) : U8))
+        let a1 = simd.from_bits((simd.cast((list.lanes(blocks, o + 32) : B32)) : U8))
+        let y0 = simd.add(x0, simd.mul(a0, volume))
+        let y1 = simd.add(x1, simd.mul(a1, volume))
+        list.set_lanes(mut blocks, q, (simd.cast(simd.to_bits(y0)) : B32))
+        list.set_lanes(mut blocks, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
     }
 }
 
-/// Moves n floats of a block into a delay line and the line's prior floats out.
-pub fn exchange(
-    mut line: List[f32],
-    at: u64,
-    mut blocks: List[f32],
-    from: u64,
-    to: u64,
-    n: u64,
-) noalloc {
-    for i in 0u64 .. n / 8 {
+/// Moves n stereo frames of a block into a delay line and the line's prior frames out.
+pub fn exchange(mut line: Bytes, at: u64, mut blocks: Bytes, from: u64, to: u64, n: u64) noalloc {
+    for i in 0u64 .. n {
         let k = i * 8
-        let prior: F8 = list.lanes(line, at + k)
-        let next: F8 = list.lanes(blocks, from + k)
-        list.set_lanes(mut line, at + k, next)
-        list.set_lanes(mut blocks, to + k, prior)
-    }
-    for k in n / 8 * 8 .. n {
-        let prior = line[at + k]
-        line[at + k] = blocks[from + k]
-        blocks[to + k] = prior
+        let prior: u64 = list.word_le(line, at + k)
+        let next: u64 = list.word_le(blocks, from + k)
+        list.set_word_le(mut line, at + k, next)
+        list.set_word_le(mut blocks, to + k, prior)
     }
 }
 
-/// Adds planar channels to stereo frames: (left, right) * gain.
-fn weave(left: List[f32], right: List[f32], mut bus: List[f32], n: u64, gain: f32) noalloc {
+/// Adds planar channels to stereo frames at to: (left, right) * gain.
+fn weave(left: List[f32], right: List[f32], mut out: Bytes, to: u64, n: u64, gain: f32) noalloc {
     let level: F8 = simd.splat(gain)
-    for i in 0u64 .. (n + 7) / 8 {
-        let q = i * 16
+    for i in 0u64 .. n / 8 {
         let x: F8 = list.lanes(left, i * 8)
         let y: F8 = list.lanes(right, i * 8)
-        let a: F8 = list.lanes(bus, q)
-        let b: F8 = list.lanes(bus, q + 8)
-        let low = simd.mul(simd.shuffle(x, y, [0, 8, 1, 9, 2, 10, 3, 11]), level)
-        let high = simd.mul(simd.shuffle(x, y, [4, 12, 5, 13, 6, 14, 7, 15]), level)
-        list.set_lanes(mut bus, q, simd.add(a, low))
-        list.set_lanes(mut bus, q + 8, simd.add(b, high))
+        let z0 = simd.shuffle(x, y, [0, 8, 1, 9, 2, 10, 3, 11])
+        let z1 = simd.shuffle(x, y, [4, 12, 5, 13, 6, 14, 7, 15])
+        let q = to + i * 64
+        let a0 = simd.from_bits((simd.cast((list.lanes(out, q) : B32)) : U8))
+        let a1 = simd.from_bits((simd.cast((list.lanes(out, q + 32) : B32)) : U8))
+        let y0 = simd.add(a0, simd.mul(z0, level))
+        let y1 = simd.add(a1, simd.mul(z1, level))
+        list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
+        list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
+    }
+    for i in n / 8 * 8 .. n {
+        put(mut out, to + i * 8, left[i] * gain, true)
+        put(mut out, to + i * 8 + 4, right[i] * gain, true)
     }
 }
 
@@ -209,19 +227,21 @@ pub fn occlude(mut lp: LowPass, thickness: f32) -> f32 noalloc {
     hz
 }
 
-pub fn filter(mut lp: LowPass, mut line: List[f32], from: u64, n: u64) noalloc {
-    if lp.bypass {
-        return
-    }
+pub fn bypassed(lp: LowPass) -> bool noalloc {
+    lp.bypass
+}
+
+/// Filters mono samples into line, past its history.
+pub fn filter(mut lp: LowPass, mono: Bytes, mut line: Bytes) noalloc {
     let LowPass(b0: b0, b1: b1, a1: a1, a2: a2, z1: start1, z2: start2, bypass: _) = lp
     let mut z1 = start1
     let mut z2 = start2
-    for i in from .. from + n {
-        let input = line[i]
+    for i in 0u64 .. list.len(mono) / 4 {
+        let input = float.from_bits32(list.word_le(mono, i * 4))
         let out = b0 * input + z1
         z1 = b1 * input - a1 * out + z2
         z2 = b0 * input - a2 * out
-        line[i] = out
+        list.set_word_le(mut line, TAPS * 4 + i * 4, float.to_bits32(out))
     }
     lp.z1 = z1
     lp.z2 = z2
@@ -268,9 +288,9 @@ pub fn reverb() -> Reverb {
         left: bank([1116, 1188, 1277, 1356, 556, 441]),
         right: bank([1139, 1211, 1300, 1379, 579, 464]),
         send: 0.0,
-        mono: silence(ROOM),
-        wet_left: silence(ROOM),
-        wet_right: silence(ROOM),
+        mono: silence(BLOCK),
+        wet_left: silence(BLOCK),
+        wet_right: silence(BLOCK),
     )
     set_reverb(mut rev, 0.0, 0.5)
     rev
@@ -413,19 +433,27 @@ pub fn reverb_enabled(rev: Reverb) -> bool noalloc {
     float.gt(rev.send, 0.0)
 }
 
-pub fn apply_reverb(mut rev: Reverb, mut bus: List[f32], n: u64) noalloc {
+/// Adds the reverb of the stereo frames at .. at + n * 8 to them. A call takes up to one block.
+pub fn apply_reverb(mut rev: Reverb, mut out: Bytes, at: u64, n: u64) noalloc {
     let quarter: F8 = simd.splat(0.25)
-    for i in 0u64 .. (n + 7) / 8 {
-        let q = i * 16
-        let a: F8 = list.lanes(bus, q)
-        let b: F8 = list.lanes(bus, q + 8)
+    for i in 0u64 .. n / 8 {
+        let q = at + i * 64
+        let a = simd.from_bits((simd.cast((list.lanes(out, q) : B32)) : U8))
+        let b = simd.from_bits((simd.cast((list.lanes(out, q + 32) : B32)) : U8))
         let left = simd.shuffle(a, b, [0, 2, 4, 6, 8, 10, 12, 14])
         let right = simd.shuffle(a, b, [1, 3, 5, 7, 9, 11, 13, 15])
         list.set_lanes(mut rev.mono, i * 8, simd.mul(simd.add(left, right), quarter))
     }
+    for i in n / 8 * 8 .. n {
+        let q = at + i * 8
+        rev.mono[
+            i
+        ] = (float.from_bits32(list.word_le(out, q)) + float.from_bits32(list.word_le(out, q + 4)))
+            * 0.25
+    }
     wet(mut rev.left, rev.mono, mut rev.wet_left, n)
     wet(mut rev.right, rev.mono, mut rev.wet_right, n)
-    weave(rev.wet_left, rev.wet_right, mut bus, n, rev.send)
+    weave(rev.wet_left, rev.wet_right, mut out, at, n, rev.send)
 }
 
 pub opaque type HrtfTable: send {
@@ -502,18 +530,23 @@ pub fn tap(row: u64, sample: u64, swap: bool) -> (f32, f32) {
 }
 
 pub opaque type Fir: send {
-    history: List[f32],
+    history: Bytes,
     left: List[f32],
     right: List[f32],
     loaded: Option[(u64, bool)],
 }
 
 pub fn fir() -> Fir {
-    Fir(history: silence(TAPS), left: silence(TAPS), right: silence(TAPS), loaded: None)
+    Fir(
+        history: list.filled(TAPS * 4, 0u8),
+        left: silence(TAPS),
+        right: silence(TAPS),
+        loaded: None,
+    )
 }
 
 pub fn clear_fir(mut state: Fir) noalloc {
-    list.fill_slice(mut state.history, 0, TAPS, 0.0f32)
+    list.fill_slice(mut state.history, 0, TAPS * 4, 0u8)
 }
 
 pub fn aim_fir(mut state: Fir, table: HrtfTable, row: u64, swap: bool) noalloc {
@@ -528,186 +561,388 @@ pub fn aim_fir(mut state: Fir, table: HrtfTable, row: u64, swap: bool) noalloc {
     state.loaded = Some((row, swap))
 }
 
-/// Filters line[TAPS .. TAPS + n] and adds it to stereo frames: (left, right) * gain.
-/// The first TAPS samples of line are scratch for history. Each output sums its taps in
-/// ascending order, so block size cannot change a bit.
+/// Taps one run of the FIR covers.
+const RUN: u64 = 32
+
+/// Scratch any FIR may use. taps holds runs of RUN taps, each tap eight times over, the left
+/// ear's before the right's. windows holds the input a run reads for eight frames, one window
+/// for every eight frames of the line. ears sums eight frames of the left ear, then the right.
+pub opaque type Fan: send {
+    taps: List[Inline[f32, 512]],
+    windows: List[Inline[u32, 40]],
+    ears: List[Inline[f32, 16]],
+}
+
+pub fn fan() -> Fan {
+    Fan(
+        taps: list.filled(TAPS / RUN, [0.0f32; 512]),
+        windows: list.filled((TAPS - RUN + BLOCK) / 8, [0u32; 40]),
+        ears: list.filled(BLOCK / 8, [0.0f32; 16]),
+    )
+}
+
+fn spread(state: Fir, mut fan: Fan) noalloc {
+    for k in 0u64 .. TAPS {
+        let at = k % RUN * 8
+        let l: F8 = simd.splat(state.left[k])
+        let r: F8 = simd.splat(state.right[k])
+        inline.set_lanes(mut fan.taps[k / RUN], at, l)
+        inline.set_lanes(mut fan.taps[k / RUN], at + RUN * 8, r)
+    }
+}
+
+/// Adds one run of taps to eight frames of both ears. a, b, c and d are the same window: loads
+/// from different names stay whole and apart, so each ear is one unbroken vector run.
+fn run_taps(
+    taps: Inline[f32, 512],
+    a: Inline[u32, 40],
+    b: Inline[u32, 40],
+    c: Inline[u32, 40],
+    d: Inline[u32, 40],
+    mut ears: Inline[f32, 16],
+) noalloc {
+    let l0: F8 = inline.lanes(ears, 0)
+    let l1 = simd.add(
+        l0,
+        simd.mul(simd.from_bits((inline.lanes(a, 31) : U8)), (inline.lanes(taps, 0) : F8)),
+    )
+    let l2 = simd.add(
+        l1,
+        simd.mul(simd.from_bits((inline.lanes(a, 30) : U8)), (inline.lanes(taps, 8) : F8)),
+    )
+    let l3 = simd.add(
+        l2,
+        simd.mul(simd.from_bits((inline.lanes(b, 29) : U8)), (inline.lanes(taps, 16) : F8)),
+    )
+    let l4 = simd.add(
+        l3,
+        simd.mul(simd.from_bits((inline.lanes(b, 28) : U8)), (inline.lanes(taps, 24) : F8)),
+    )
+    let l5 = simd.add(
+        l4,
+        simd.mul(simd.from_bits((inline.lanes(a, 27) : U8)), (inline.lanes(taps, 32) : F8)),
+    )
+    let l6 = simd.add(
+        l5,
+        simd.mul(simd.from_bits((inline.lanes(a, 26) : U8)), (inline.lanes(taps, 40) : F8)),
+    )
+    let l7 = simd.add(
+        l6,
+        simd.mul(simd.from_bits((inline.lanes(b, 25) : U8)), (inline.lanes(taps, 48) : F8)),
+    )
+    let l8 = simd.add(
+        l7,
+        simd.mul(simd.from_bits((inline.lanes(b, 24) : U8)), (inline.lanes(taps, 56) : F8)),
+    )
+    let l9 = simd.add(
+        l8,
+        simd.mul(simd.from_bits((inline.lanes(a, 23) : U8)), (inline.lanes(taps, 64) : F8)),
+    )
+    let l10 = simd.add(
+        l9,
+        simd.mul(simd.from_bits((inline.lanes(a, 22) : U8)), (inline.lanes(taps, 72) : F8)),
+    )
+    let l11 = simd.add(
+        l10,
+        simd.mul(simd.from_bits((inline.lanes(b, 21) : U8)), (inline.lanes(taps, 80) : F8)),
+    )
+    let l12 = simd.add(
+        l11,
+        simd.mul(simd.from_bits((inline.lanes(b, 20) : U8)), (inline.lanes(taps, 88) : F8)),
+    )
+    let l13 = simd.add(
+        l12,
+        simd.mul(simd.from_bits((inline.lanes(a, 19) : U8)), (inline.lanes(taps, 96) : F8)),
+    )
+    let l14 = simd.add(
+        l13,
+        simd.mul(simd.from_bits((inline.lanes(a, 18) : U8)), (inline.lanes(taps, 104) : F8)),
+    )
+    let l15 = simd.add(
+        l14,
+        simd.mul(simd.from_bits((inline.lanes(b, 17) : U8)), (inline.lanes(taps, 112) : F8)),
+    )
+    let l16 = simd.add(
+        l15,
+        simd.mul(simd.from_bits((inline.lanes(b, 16) : U8)), (inline.lanes(taps, 120) : F8)),
+    )
+    let l17 = simd.add(
+        l16,
+        simd.mul(simd.from_bits((inline.lanes(a, 15) : U8)), (inline.lanes(taps, 128) : F8)),
+    )
+    let l18 = simd.add(
+        l17,
+        simd.mul(simd.from_bits((inline.lanes(a, 14) : U8)), (inline.lanes(taps, 136) : F8)),
+    )
+    let l19 = simd.add(
+        l18,
+        simd.mul(simd.from_bits((inline.lanes(b, 13) : U8)), (inline.lanes(taps, 144) : F8)),
+    )
+    let l20 = simd.add(
+        l19,
+        simd.mul(simd.from_bits((inline.lanes(b, 12) : U8)), (inline.lanes(taps, 152) : F8)),
+    )
+    let l21 = simd.add(
+        l20,
+        simd.mul(simd.from_bits((inline.lanes(a, 11) : U8)), (inline.lanes(taps, 160) : F8)),
+    )
+    let l22 = simd.add(
+        l21,
+        simd.mul(simd.from_bits((inline.lanes(a, 10) : U8)), (inline.lanes(taps, 168) : F8)),
+    )
+    let l23 = simd.add(
+        l22,
+        simd.mul(simd.from_bits((inline.lanes(b, 9) : U8)), (inline.lanes(taps, 176) : F8)),
+    )
+    let l24 = simd.add(
+        l23,
+        simd.mul(simd.from_bits((inline.lanes(b, 8) : U8)), (inline.lanes(taps, 184) : F8)),
+    )
+    let l25 = simd.add(
+        l24,
+        simd.mul(simd.from_bits((inline.lanes(a, 7) : U8)), (inline.lanes(taps, 192) : F8)),
+    )
+    let l26 = simd.add(
+        l25,
+        simd.mul(simd.from_bits((inline.lanes(a, 6) : U8)), (inline.lanes(taps, 200) : F8)),
+    )
+    let l27 = simd.add(
+        l26,
+        simd.mul(simd.from_bits((inline.lanes(b, 5) : U8)), (inline.lanes(taps, 208) : F8)),
+    )
+    let l28 = simd.add(
+        l27,
+        simd.mul(simd.from_bits((inline.lanes(b, 4) : U8)), (inline.lanes(taps, 216) : F8)),
+    )
+    let l29 = simd.add(
+        l28,
+        simd.mul(simd.from_bits((inline.lanes(a, 3) : U8)), (inline.lanes(taps, 224) : F8)),
+    )
+    let l30 = simd.add(
+        l29,
+        simd.mul(simd.from_bits((inline.lanes(a, 2) : U8)), (inline.lanes(taps, 232) : F8)),
+    )
+    let l31 = simd.add(
+        l30,
+        simd.mul(simd.from_bits((inline.lanes(b, 1) : U8)), (inline.lanes(taps, 240) : F8)),
+    )
+    let l32 = simd.add(
+        l31,
+        simd.mul(simd.from_bits((inline.lanes(b, 0) : U8)), (inline.lanes(taps, 248) : F8)),
+    )
+    inline.set_lanes(mut ears, 0, l32)
+    let r0: F8 = inline.lanes(ears, 8)
+    let r1 = simd.add(
+        r0,
+        simd.mul(simd.from_bits((inline.lanes(c, 31) : U8)), (inline.lanes(taps, 256) : F8)),
+    )
+    let r2 = simd.add(
+        r1,
+        simd.mul(simd.from_bits((inline.lanes(c, 30) : U8)), (inline.lanes(taps, 264) : F8)),
+    )
+    let r3 = simd.add(
+        r2,
+        simd.mul(simd.from_bits((inline.lanes(d, 29) : U8)), (inline.lanes(taps, 272) : F8)),
+    )
+    let r4 = simd.add(
+        r3,
+        simd.mul(simd.from_bits((inline.lanes(d, 28) : U8)), (inline.lanes(taps, 280) : F8)),
+    )
+    let r5 = simd.add(
+        r4,
+        simd.mul(simd.from_bits((inline.lanes(c, 27) : U8)), (inline.lanes(taps, 288) : F8)),
+    )
+    let r6 = simd.add(
+        r5,
+        simd.mul(simd.from_bits((inline.lanes(c, 26) : U8)), (inline.lanes(taps, 296) : F8)),
+    )
+    let r7 = simd.add(
+        r6,
+        simd.mul(simd.from_bits((inline.lanes(d, 25) : U8)), (inline.lanes(taps, 304) : F8)),
+    )
+    let r8 = simd.add(
+        r7,
+        simd.mul(simd.from_bits((inline.lanes(d, 24) : U8)), (inline.lanes(taps, 312) : F8)),
+    )
+    let r9 = simd.add(
+        r8,
+        simd.mul(simd.from_bits((inline.lanes(c, 23) : U8)), (inline.lanes(taps, 320) : F8)),
+    )
+    let r10 = simd.add(
+        r9,
+        simd.mul(simd.from_bits((inline.lanes(c, 22) : U8)), (inline.lanes(taps, 328) : F8)),
+    )
+    let r11 = simd.add(
+        r10,
+        simd.mul(simd.from_bits((inline.lanes(d, 21) : U8)), (inline.lanes(taps, 336) : F8)),
+    )
+    let r12 = simd.add(
+        r11,
+        simd.mul(simd.from_bits((inline.lanes(d, 20) : U8)), (inline.lanes(taps, 344) : F8)),
+    )
+    let r13 = simd.add(
+        r12,
+        simd.mul(simd.from_bits((inline.lanes(c, 19) : U8)), (inline.lanes(taps, 352) : F8)),
+    )
+    let r14 = simd.add(
+        r13,
+        simd.mul(simd.from_bits((inline.lanes(c, 18) : U8)), (inline.lanes(taps, 360) : F8)),
+    )
+    let r15 = simd.add(
+        r14,
+        simd.mul(simd.from_bits((inline.lanes(d, 17) : U8)), (inline.lanes(taps, 368) : F8)),
+    )
+    let r16 = simd.add(
+        r15,
+        simd.mul(simd.from_bits((inline.lanes(d, 16) : U8)), (inline.lanes(taps, 376) : F8)),
+    )
+    let r17 = simd.add(
+        r16,
+        simd.mul(simd.from_bits((inline.lanes(c, 15) : U8)), (inline.lanes(taps, 384) : F8)),
+    )
+    let r18 = simd.add(
+        r17,
+        simd.mul(simd.from_bits((inline.lanes(c, 14) : U8)), (inline.lanes(taps, 392) : F8)),
+    )
+    let r19 = simd.add(
+        r18,
+        simd.mul(simd.from_bits((inline.lanes(d, 13) : U8)), (inline.lanes(taps, 400) : F8)),
+    )
+    let r20 = simd.add(
+        r19,
+        simd.mul(simd.from_bits((inline.lanes(d, 12) : U8)), (inline.lanes(taps, 408) : F8)),
+    )
+    let r21 = simd.add(
+        r20,
+        simd.mul(simd.from_bits((inline.lanes(c, 11) : U8)), (inline.lanes(taps, 416) : F8)),
+    )
+    let r22 = simd.add(
+        r21,
+        simd.mul(simd.from_bits((inline.lanes(c, 10) : U8)), (inline.lanes(taps, 424) : F8)),
+    )
+    let r23 = simd.add(
+        r22,
+        simd.mul(simd.from_bits((inline.lanes(d, 9) : U8)), (inline.lanes(taps, 432) : F8)),
+    )
+    let r24 = simd.add(
+        r23,
+        simd.mul(simd.from_bits((inline.lanes(d, 8) : U8)), (inline.lanes(taps, 440) : F8)),
+    )
+    let r25 = simd.add(
+        r24,
+        simd.mul(simd.from_bits((inline.lanes(c, 7) : U8)), (inline.lanes(taps, 448) : F8)),
+    )
+    let r26 = simd.add(
+        r25,
+        simd.mul(simd.from_bits((inline.lanes(c, 6) : U8)), (inline.lanes(taps, 456) : F8)),
+    )
+    let r27 = simd.add(
+        r26,
+        simd.mul(simd.from_bits((inline.lanes(d, 5) : U8)), (inline.lanes(taps, 464) : F8)),
+    )
+    let r28 = simd.add(
+        r27,
+        simd.mul(simd.from_bits((inline.lanes(d, 4) : U8)), (inline.lanes(taps, 472) : F8)),
+    )
+    let r29 = simd.add(
+        r28,
+        simd.mul(simd.from_bits((inline.lanes(c, 3) : U8)), (inline.lanes(taps, 480) : F8)),
+    )
+    let r30 = simd.add(
+        r29,
+        simd.mul(simd.from_bits((inline.lanes(c, 2) : U8)), (inline.lanes(taps, 488) : F8)),
+    )
+    let r31 = simd.add(
+        r30,
+        simd.mul(simd.from_bits((inline.lanes(d, 1) : U8)), (inline.lanes(taps, 496) : F8)),
+    )
+    let r32 = simd.add(
+        r31,
+        simd.mul(simd.from_bits((inline.lanes(d, 0) : U8)), (inline.lanes(taps, 504) : F8)),
+    )
+    inline.set_lanes(mut ears, 8, r32)
+}
+
+/// Filters n samples of line past its history: (left, right) * gain, added to the stereo frames
+/// at to or written over them. Each output sums its taps in ascending order, so block size cannot
+/// change a bit. Reads whole vectors, so line runs on past its last sample.
 pub fn convolve(
     mut state: Fir,
-    mut line: List[f32],
-    mut bus: List[f32],
+    mut line: Bytes,
+    mut fan: Fan,
+    mut out: Bytes,
+    to: u64,
     n: u64,
     gain: f32,
+    add: bool,
 ) noalloc {
-    let level: F8 = simd.splat(gain)
     list.copy_from_slice(mut line, 0, state.history)
-    for g in 0u64 .. (n + 15) / 16 {
-        let at = TAPS + g * 16
-        let mut l0: F8 = simd.splat(0.0)
-        let mut l1: F8 = simd.splat(0.0)
-        let mut r0: F8 = simd.splat(0.0)
-        let mut r1: F8 = simd.splat(0.0)
-        for j in 0u64 .. TAPS / 16 {
-            let k = j * 16
-            let left = list.slice(state.left, k, k + 16)
-            let right = list.slice(state.right, k, k + 16)
-            let w0 = at - k - 1
-            let x0 = list.slice(line, w0, w0 + 17)
-            let a0: F8 = simd.splat(left[0])
-            let b0: F8 = simd.splat(right[0])
-            let p0: F8 = list.lanes(x0, 1)
-            l0 = simd.add(l0, simd.mul(p0, a0))
-            r0 = simd.add(r0, simd.mul(p0, b0))
-            let q0: F8 = list.lanes(x0, 9)
-            l1 = simd.add(l1, simd.mul(q0, a0))
-            r1 = simd.add(r1, simd.mul(q0, b0))
-            let a1: F8 = simd.splat(left[1])
-            let b1: F8 = simd.splat(right[1])
-            let p1: F8 = list.lanes(x0, 0)
-            l0 = simd.add(l0, simd.mul(p1, a1))
-            r0 = simd.add(r0, simd.mul(p1, b1))
-            let q1: F8 = list.lanes(x0, 8)
-            l1 = simd.add(l1, simd.mul(q1, a1))
-            r1 = simd.add(r1, simd.mul(q1, b1))
-            let w2 = at - k - 3
-            let x2 = list.slice(line, w2, w2 + 17)
-            let a2: F8 = simd.splat(left[2])
-            let b2: F8 = simd.splat(right[2])
-            let p2: F8 = list.lanes(x2, 1)
-            l0 = simd.add(l0, simd.mul(p2, a2))
-            r0 = simd.add(r0, simd.mul(p2, b2))
-            let q2: F8 = list.lanes(x2, 9)
-            l1 = simd.add(l1, simd.mul(q2, a2))
-            r1 = simd.add(r1, simd.mul(q2, b2))
-            let a3: F8 = simd.splat(left[3])
-            let b3: F8 = simd.splat(right[3])
-            let p3: F8 = list.lanes(x2, 0)
-            l0 = simd.add(l0, simd.mul(p3, a3))
-            r0 = simd.add(r0, simd.mul(p3, b3))
-            let q3: F8 = list.lanes(x2, 8)
-            l1 = simd.add(l1, simd.mul(q3, a3))
-            r1 = simd.add(r1, simd.mul(q3, b3))
-            let w4 = at - k - 5
-            let x4 = list.slice(line, w4, w4 + 17)
-            let a4: F8 = simd.splat(left[4])
-            let b4: F8 = simd.splat(right[4])
-            let p4: F8 = list.lanes(x4, 1)
-            l0 = simd.add(l0, simd.mul(p4, a4))
-            r0 = simd.add(r0, simd.mul(p4, b4))
-            let q4: F8 = list.lanes(x4, 9)
-            l1 = simd.add(l1, simd.mul(q4, a4))
-            r1 = simd.add(r1, simd.mul(q4, b4))
-            let a5: F8 = simd.splat(left[5])
-            let b5: F8 = simd.splat(right[5])
-            let p5: F8 = list.lanes(x4, 0)
-            l0 = simd.add(l0, simd.mul(p5, a5))
-            r0 = simd.add(r0, simd.mul(p5, b5))
-            let q5: F8 = list.lanes(x4, 8)
-            l1 = simd.add(l1, simd.mul(q5, a5))
-            r1 = simd.add(r1, simd.mul(q5, b5))
-            let w6 = at - k - 7
-            let x6 = list.slice(line, w6, w6 + 17)
-            let a6: F8 = simd.splat(left[6])
-            let b6: F8 = simd.splat(right[6])
-            let p6: F8 = list.lanes(x6, 1)
-            l0 = simd.add(l0, simd.mul(p6, a6))
-            r0 = simd.add(r0, simd.mul(p6, b6))
-            let q6: F8 = list.lanes(x6, 9)
-            l1 = simd.add(l1, simd.mul(q6, a6))
-            r1 = simd.add(r1, simd.mul(q6, b6))
-            let a7: F8 = simd.splat(left[7])
-            let b7: F8 = simd.splat(right[7])
-            let p7: F8 = list.lanes(x6, 0)
-            l0 = simd.add(l0, simd.mul(p7, a7))
-            r0 = simd.add(r0, simd.mul(p7, b7))
-            let q7: F8 = list.lanes(x6, 8)
-            l1 = simd.add(l1, simd.mul(q7, a7))
-            r1 = simd.add(r1, simd.mul(q7, b7))
-            let w8 = at - k - 9
-            let x8 = list.slice(line, w8, w8 + 17)
-            let a8: F8 = simd.splat(left[8])
-            let b8: F8 = simd.splat(right[8])
-            let p8: F8 = list.lanes(x8, 1)
-            l0 = simd.add(l0, simd.mul(p8, a8))
-            r0 = simd.add(r0, simd.mul(p8, b8))
-            let q8: F8 = list.lanes(x8, 9)
-            l1 = simd.add(l1, simd.mul(q8, a8))
-            r1 = simd.add(r1, simd.mul(q8, b8))
-            let a9: F8 = simd.splat(left[9])
-            let b9: F8 = simd.splat(right[9])
-            let p9: F8 = list.lanes(x8, 0)
-            l0 = simd.add(l0, simd.mul(p9, a9))
-            r0 = simd.add(r0, simd.mul(p9, b9))
-            let q9: F8 = list.lanes(x8, 8)
-            l1 = simd.add(l1, simd.mul(q9, a9))
-            r1 = simd.add(r1, simd.mul(q9, b9))
-            let w10 = at - k - 11
-            let x10 = list.slice(line, w10, w10 + 17)
-            let a10: F8 = simd.splat(left[10])
-            let b10: F8 = simd.splat(right[10])
-            let p10: F8 = list.lanes(x10, 1)
-            l0 = simd.add(l0, simd.mul(p10, a10))
-            r0 = simd.add(r0, simd.mul(p10, b10))
-            let q10: F8 = list.lanes(x10, 9)
-            l1 = simd.add(l1, simd.mul(q10, a10))
-            r1 = simd.add(r1, simd.mul(q10, b10))
-            let a11: F8 = simd.splat(left[11])
-            let b11: F8 = simd.splat(right[11])
-            let p11: F8 = list.lanes(x10, 0)
-            l0 = simd.add(l0, simd.mul(p11, a11))
-            r0 = simd.add(r0, simd.mul(p11, b11))
-            let q11: F8 = list.lanes(x10, 8)
-            l1 = simd.add(l1, simd.mul(q11, a11))
-            r1 = simd.add(r1, simd.mul(q11, b11))
-            let w12 = at - k - 13
-            let x12 = list.slice(line, w12, w12 + 17)
-            let a12: F8 = simd.splat(left[12])
-            let b12: F8 = simd.splat(right[12])
-            let p12: F8 = list.lanes(x12, 1)
-            l0 = simd.add(l0, simd.mul(p12, a12))
-            r0 = simd.add(r0, simd.mul(p12, b12))
-            let q12: F8 = list.lanes(x12, 9)
-            l1 = simd.add(l1, simd.mul(q12, a12))
-            r1 = simd.add(r1, simd.mul(q12, b12))
-            let a13: F8 = simd.splat(left[13])
-            let b13: F8 = simd.splat(right[13])
-            let p13: F8 = list.lanes(x12, 0)
-            l0 = simd.add(l0, simd.mul(p13, a13))
-            r0 = simd.add(r0, simd.mul(p13, b13))
-            let q13: F8 = list.lanes(x12, 8)
-            l1 = simd.add(l1, simd.mul(q13, a13))
-            r1 = simd.add(r1, simd.mul(q13, b13))
-            let w14 = at - k - 15
-            let x14 = list.slice(line, w14, w14 + 17)
-            let a14: F8 = simd.splat(left[14])
-            let b14: F8 = simd.splat(right[14])
-            let p14: F8 = list.lanes(x14, 1)
-            l0 = simd.add(l0, simd.mul(p14, a14))
-            r0 = simd.add(r0, simd.mul(p14, b14))
-            let q14: F8 = list.lanes(x14, 9)
-            l1 = simd.add(l1, simd.mul(q14, a14))
-            r1 = simd.add(r1, simd.mul(q14, b14))
-            let a15: F8 = simd.splat(left[15])
-            let b15: F8 = simd.splat(right[15])
-            let p15: F8 = list.lanes(x14, 0)
-            l0 = simd.add(l0, simd.mul(p15, a15))
-            r0 = simd.add(r0, simd.mul(p15, b15))
-            let q15: F8 = list.lanes(x14, 8)
-            l1 = simd.add(l1, simd.mul(q15, a15))
-            r1 = simd.add(r1, simd.mul(q15, b15))
-        }
-        let q = g * 32
-        let y0: F8 = list.lanes(bus, q)
-        let y1: F8 = list.lanes(bus, q + 8)
-        let y2: F8 = list.lanes(bus, q + 16)
-        let y3: F8 = list.lanes(bus, q + 24)
-        let z0 = simd.mul(simd.shuffle(l0, r0, [0, 8, 1, 9, 2, 10, 3, 11]), level)
-        let z1 = simd.mul(simd.shuffle(l0, r0, [4, 12, 5, 13, 6, 14, 7, 15]), level)
-        let z2 = simd.mul(simd.shuffle(l1, r1, [0, 8, 1, 9, 2, 10, 3, 11]), level)
-        let z3 = simd.mul(simd.shuffle(l1, r1, [4, 12, 5, 13, 6, 14, 7, 15]), level)
-        list.set_lanes(mut bus, q, simd.add(y0, z0))
-        list.set_lanes(mut bus, q + 8, simd.add(y1, z1))
-        list.set_lanes(mut bus, q + 16, simd.add(y2, z2))
-        list.set_lanes(mut bus, q + 24, simd.add(y3, z3))
+    spread(state, mut fan)
+    let groups = (n + 7) / 8
+    let ahead = (TAPS - RUN) / 8
+    for i in 0u64 .. groups + ahead {
+        let p = (i * 8 + 1) * 4
+        let run = list.slice(line, p, p + (RUN + 8) * 4)
+        let x0: U8 = simd.cast((list.lanes(run, 0) : B32))
+        let x1: U8 = simd.cast((list.lanes(run, 32) : B32))
+        let x2: U8 = simd.cast((list.lanes(run, 64) : B32))
+        let x3: U8 = simd.cast((list.lanes(run, 96) : B32))
+        let x4: U8 = simd.cast((list.lanes(run, 128) : B32))
+        inline.set_lanes(mut fan.windows[i], 0, x0)
+        inline.set_lanes(mut fan.windows[i], 8, x1)
+        inline.set_lanes(mut fan.windows[i], 16, x2)
+        inline.set_lanes(mut fan.windows[i], 24, x3)
+        inline.set_lanes(mut fan.windows[i], 32, x4)
     }
-    list.copy_from_slice(mut state.history, 0, list.slice(line, n, n + TAPS))
+    for g in 0u64 .. groups {
+        fan.ears[g] = [0.0f32; 16]
+    }
+    for j in 0u64 .. TAPS / RUN {
+        for g in 0u64 .. groups {
+            let i = g + ahead - j * (RUN / 8)
+            run_taps(
+                fan.taps[j],
+                fan.windows[i],
+                fan.windows[i],
+                fan.windows[i],
+                fan.windows[i],
+                mut fan.ears[g],
+            )
+        }
+    }
+    let level: F8 = simd.splat(gain)
+    if add {
+        for g in 0u64 .. n / 8 {
+            let q = stride(to, g)
+            let l: F8 = inline.lanes(fan.ears[g], 0)
+            let r: F8 = inline.lanes(fan.ears[g], 8)
+            let z0 = simd.shuffle(l, r, [0, 8, 1, 9, 2, 10, 3, 11])
+            let z1 = simd.shuffle(l, r, [4, 12, 5, 13, 6, 14, 7, 15])
+            let a0 = simd.from_bits((simd.cast((list.lanes(out, q) : B32)) : U8))
+            let a1 = simd.from_bits((simd.cast((list.lanes(out, q + 32) : B32)) : U8))
+            let y0 = simd.add(a0, simd.mul(z0, level))
+            let y1 = simd.add(a1, simd.mul(z1, level))
+            list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
+            list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
+        }
+    } else {
+        for g in 0u64 .. n / 8 {
+            let q = stride(to, g)
+            let l: F8 = inline.lanes(fan.ears[g], 0)
+            let r: F8 = inline.lanes(fan.ears[g], 8)
+            let z0 = simd.shuffle(l, r, [0, 8, 1, 9, 2, 10, 3, 11])
+            let z1 = simd.shuffle(l, r, [4, 12, 5, 13, 6, 14, 7, 15])
+            let _: B32 = list.lanes(out, q + 32)
+            let y0 = simd.mul(z0, level)
+            let y1 = simd.mul(z1, level)
+            list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : B32))
+            list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : B32))
+        }
+    }
+    for i in n / 8 * 8 .. n {
+        let ears = view fan.ears[i / 8]
+        put(mut out, to + i * 8, ears[i % 8] * gain, add)
+        put(mut out, to + i * 8 + 4, ears[8 + i % 8] * gain, add)
+    }
+    list.copy_from_slice(mut state.history, 0, list.slice(line, n * 4, (n + TAPS) * 4))
 }

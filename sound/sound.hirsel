@@ -50,8 +50,8 @@ pub opaque type Mixer: send {
     voices: List[Voice],
     reverb: dsp.Reverb,
     hrtf: dsp.HrtfTable,
-    line: List[f32],
-    bus: List[f32],
+    line: Bytes,
+    fan: dsp.Fan,
 }
 
 fn forward() -> Vec3 noalloc {
@@ -112,8 +112,8 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
         voices: take voices,
         reverb: dsp.reverb(),
         hrtf: dsp.hrtf_table(),
-        line: dsp.silence(HRTF_TAPS + dsp.ROOM),
-        bus: dsp.silence(dsp.STRIDE),
+        line: list.filled((HRTF_TAPS + dsp.BLOCK + 8) * 4, 0u8),
+        fan: dsp.fan(),
     ))
 }
 
@@ -331,28 +331,57 @@ fn coefficients(mut v: Voice, hrtf: dsp.HrtfTable, relative: Vec3) -> f32 noallo
     fade
 }
 
-/// Adds n frames of the mono block at line[HRTF_TAPS ..] to stereo frames in bus.
-fn spatialize(mut v: Voice, mut line: List[f32], fade: f32, mut bus: List[f32], n: u64) noalloc {
-    dsp.filter(mut v.lp, mut line, HRTF_TAPS, n)
-    if v.use_hrtf {
-        dsp.convolve(mut v.fir, mut line, mut bus, n, fade * v.gain)
+/// Places mono samples among the stereo frames at to, added to them or written over them.
+fn spatialize(
+    mut v: Voice,
+    mut line: Bytes,
+    mut fan: dsp.Fan,
+    fade: f32,
+    mono: Bytes,
+    mut out: Bytes,
+    to: u64,
+    add: bool,
+) noalloc {
+    if !v.use_hrtf && dsp.bypassed(v.lp) {
+        place(mut v, mono, mut out, to, add)
         return
     }
-    let eased = order.min(n, v.remaining)
+    let mut done = 0u64
+    while done < list.len(mono) {
+        let end = order.min(list.len(mono), done + dsp.BLOCK * 4)
+        let block = list.slice(mono, done, end)
+        let size = end - done
+        if dsp.bypassed(v.lp) {
+            list.copy_from_slice(mut line, HRTF_TAPS * 4, block)
+        } else {
+            dsp.filter(mut v.lp, block, mut line)
+        }
+        let at = to + done * 2
+        if v.use_hrtf {
+            dsp.convolve(mut v.fir, mut line, mut fan, mut out, at, size / 4, fade * v.gain, add)
+        } else {
+            place(mut v, list.slice(line, HRTF_TAPS * 4, HRTF_TAPS * 4 + size), mut out, at, add)
+        }
+        done = end
+    }
+}
+
+/// Pans mono samples, easing toward the voice's target gains first.
+fn place(mut v: Voice, mono: Bytes, mut out: Bytes, to: u64, add: bool) noalloc {
+    let eased = order.min(list.len(mono) / 4, v.remaining)
     for i in 0u64 .. eased {
         let (l, r) = next_gain(mut v)
-        let mono = line[HRTF_TAPS + i]
-        bus[i * 2] = bus[i * 2] + mono * l * v.gain
-        bus[i * 2 + 1] = bus[i * 2 + 1] + mono * r * v.gain
+        let x = read_pcm(mono, i * 4)
+        dsp.put(mut out, to + i * 8, x * l * v.gain, add)
+        dsp.put(mut out, to + i * 8 + 4, x * r * v.gain, add)
     }
     dsp.pan(
-        line,
-        HRTF_TAPS + eased,
-        mut bus,
-        eased * 2,
-        n - eased,
+        list.slice(mono, eased * 4, list.len(mono)),
+        mut out,
+        to + eased * 8,
         (v.current_l, v.current_r),
         (v.gain, v.gain),
+        add,
     )
 }
 
@@ -382,21 +411,16 @@ fn render_into(
     }
     let pos = local_offset(mixer, mixer.voices[voice_id])
     let fade = coefficients(mut mixer.voices[voice_id], mixer.hrtf, pos)
-    let mut done = 0u64
-    while done < frames {
-        let count = order.min(frames - done, dsp.BLOCK)
-        let end = done + count
-        dsp.load(list.slice(mono, done * 4, end * 4), mut mixer.line, HRTF_TAPS)
-        if add {
-            dsp.load(list.slice(stereo, done * 8, end * 8), mut mixer.bus, 0)
-        } else {
-            // Adding to negative zero keeps every bit of the voice, including its zero signs.
-            dsp.clear(mut mixer.bus, 0, count, -0.0f32)
-        }
-        spatialize(mut mixer.voices[voice_id], mut mixer.line, fade, mut mixer.bus, count)
-        dsp.store(mixer.bus, mut stereo, done * 8, count * 2)
-        done = end
-    }
+    spatialize(
+        mut mixer.voices[voice_id],
+        mut mixer.line,
+        mut mixer.fan,
+        fade,
+        mono,
+        mut stereo,
+        0,
+        add,
+    )
     Ok(frames)
 }
 
@@ -430,11 +454,8 @@ pub fn apply_reverb(mut mixer: Mixer, mut stereo_io: Bytes) -> Result[u64, Error
     let mut done = 0u64
     while done < frames {
         let count = order.min(frames - done, dsp.BLOCK)
-        let end = done + count
-        dsp.load(list.slice(stereo_io, done * 8, end * 8), mut mixer.bus, 0)
-        dsp.apply_reverb(mut mixer.reverb, mut mixer.bus, count)
-        dsp.store(mixer.bus, mut stereo_io, done * 8, count * 2)
-        done = end
+        dsp.apply_reverb(mut mixer.reverb, mut stereo_io, done * 8, count)
+        done += count
     }
     Ok(frames)
 }
