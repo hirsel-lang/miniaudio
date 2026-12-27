@@ -36,10 +36,17 @@ type Voice: send {
     fir: dsp.Fir,
 }
 
+/// Where the listener's right, up and forward point in the world.
+type Axes {
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+}
+
 pub opaque type Mixer: send {
     position: Vec3,
     velocity: Vec3,
-    direction: Vec3,
+    axes: Axes,
     voices: List[Voice],
     reverb: dsp.Reverb,
     hrtf: dsp.HrtfTable,
@@ -58,6 +65,12 @@ fn unit(v: Vec3, fallback: Vec3) -> Vec3 noalloc {
     } else {
         fallback
     }
+}
+
+fn axes(direction: Vec3) -> Axes noalloc {
+    let ahead = unit(direction, forward())
+    let right = unit(math3d.vec3.new(0.0 - ahead.z, 0.0, ahead.x), math3d.vec3.unit_x())
+    Axes(right: right, up: math3d.vec3.cross(right, ahead), forward: ahead)
 }
 
 /// Creates a replayable 48 kHz stereo spatial mixer.
@@ -95,7 +108,7 @@ pub fn create_mixer(max_voices: u64) -> Result[Mixer, Error] {
     Ok(Mixer(
         position: math3d.vec3.zero(),
         velocity: math3d.vec3.zero(),
-        direction: forward(),
+        axes: axes(forward()),
         voices: take voices,
         reverb: dsp.reverb(),
         hrtf: dsp.hrtf_table(),
@@ -114,7 +127,7 @@ pub fn set_listener(
 ) -> Result[(), Error] noalloc {
     mixer.position = position
     mixer.velocity = velocity
-    mixer.direction = unit(direction, forward())
+    mixer.axes = axes(direction)
     Ok(())
 }
 
@@ -229,12 +242,10 @@ fn distance_gain(v: Voice, distance: f32) -> f32 noalloc {
 
 fn local_offset(m: Mixer, v: Voice) -> Vec3 noalloc {
     let delta = math3d.vec3.sub(v.position, m.position)
-    let right = unit(math3d.vec3.new(0.0 - m.direction.z, 0.0, m.direction.x), math3d.vec3.unit_x())
-    let up = math3d.vec3.cross(right, m.direction)
     math3d.vec3.new(
-        math3d.vec3.dot(delta, right),
-        math3d.vec3.dot(delta, up),
-        math3d.vec3.dot(delta, m.direction),
+        math3d.vec3.dot(delta, m.axes.right),
+        math3d.vec3.dot(delta, m.axes.up),
+        math3d.vec3.dot(delta, m.axes.forward),
     )
 }
 
