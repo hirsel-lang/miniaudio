@@ -164,7 +164,7 @@ pub fn main(argv: Args, clk: Clock, out: Stdout) -> Result[(), Exit] waits {
             tape(out)
             Ok(())
         },
-        _ => {
+        None | Some(..) => {
             result
                 .unwrap(stdout.write_line(
                 out,

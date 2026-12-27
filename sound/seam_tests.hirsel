@@ -191,7 +191,7 @@ fn law_graph_loop_seam_neighborhood() -> Result[(), sound.Error] {
                 HardCut => Jump(frame: cut, channel: 0),
                 NotANumber => Invalid,
                 Infinite => Invalid,
-                _ => Clean,
+                tests.Smooth | tests.Quiet | tests.Attack => Clean,
             }
             assert(seam(split, cut) == expected)
         }

@@ -231,7 +231,13 @@ fn pw_error(take e: pipewire.Error) -> Error {
         MissingDevice => Unknown(-6),
         BadArg => BadArg,
         InvalidState => InvalidState,
-        _ => BackendError,
+        pipewire.Disconnected
+            | pipewire.ServiceError(..)
+            | pipewire.EventLoss
+            | pipewire.BackendError
+            | pipewire.Protocol
+            | pipewire.BadFormat
+            | pipewire.Limit => BackendError,
     }
 }
 
@@ -240,7 +246,9 @@ fn hal_error(take e: coreaudio.Error) -> Error {
         Missing => Unknown(-6),
         BadArg => BadArg,
         InvalidState => InvalidState,
-        _ => BackendError,
+        coreaudio.BadProperty
+            | coreaudio.UnsupportedFormat
+            | coreaudio.BackendError(..) => BackendError,
     }
 }
 

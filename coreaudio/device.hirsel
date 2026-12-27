@@ -152,7 +152,7 @@ fn inactive(io: IOProc, object: u32) -> bool noalloc {
     }
     match channel.try_receive(io.port.halt) {
         Error(Empty) => false,
-        _ => true,
+        Ok(..) | Error(Empty | Closed) => true,
     }
 }
 

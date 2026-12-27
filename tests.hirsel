@@ -169,11 +169,27 @@ fn law_device_enumeration_bounds(
     }
     match miniaudio.enumerate_devices(f, Output, miniaudio.MAX_DEVICES + 1) {
         Error(BadArg) => (),
-        _ => return Error(InvalidState),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => return Error(InvalidState),
     }
     match miniaudio.enumerate_devices(f, Input, miniaudio.MAX_DEVICES + 1) {
         Error(BadArg) => (),
-        _ => return Error(InvalidState),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => return Error(InvalidState),
     }
     let zero_out = miniaudio.list_playback_devices(f, 0)?
     assert(list.len(zero_out.devices) == 0)
@@ -452,19 +468,51 @@ fn law_named_target_validation(
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     match miniaudio.open_device_on(f, Playback, Id("sink"), 2, 256, true) {
         Error(BadArg) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     match miniaudio.open_device_on(f, Duplex, Id("sink"), 2, 256, false) {
         Error(BadArg) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     match miniaudio.open_device_on(f, Capture, Id(""), 1, 256, false) {
         Error(BadArg) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     match miniaudio.open_device_on(f, Playback, Id("sink\x00extra"), 2, 256, false) {
         Error(BadArg) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     let mut dev = miniaudio.open_device_on(f, Duplex, SystemDefault, 2, 256, true)?
     assert(miniaudio.device_state(mut dev) == Stopped)
@@ -489,7 +537,15 @@ fn law_named_capture_is_lazy(
     if virtual_pair(ins, "hma-test-source", "hma-default-source") {
         match miniaudio.start_device(mut dev) {
             Error(Unknown(-6)) => {},
-            _ => assert(false),
+            Ok(..)
+                | Error(
+                    miniaudio.BadArg
+                        | miniaudio.AllocFail
+                        | miniaudio.BackendError
+                        | miniaudio.InvalidState
+                        | miniaudio.OutOfRange
+                        | miniaudio.Unknown(..),
+                ) => assert(false),
         }
         assert(miniaudio.device_state(mut dev) == Stopped)
         assert(miniaudio.pull_capture(mut dev, mut buf)? == 0)
@@ -530,7 +586,15 @@ fn law_virtual_named_unplug(
     let mut wrong = miniaudio.open_device_on(f, Capture, Id("hma-test-sink"), 1, 256, false)?
     match miniaudio.start_device(mut wrong) {
         Error(Unknown(-6)) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     assert(miniaudio.device_stats(mut wrong)?.callback_frames_total == 0)
     let mut out = miniaudio.open_device_on(f, Playback, Id("hma-test-sink"), 2, 4096, false)?
@@ -555,22 +619,54 @@ fn law_virtual_named_unplug(
     assert(miniaudio.device_stats(mut inp)?.callback_frames_total == recorded)
     match miniaudio.pull_capture(mut inp, mut pcm) {
         Error(InvalidState) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     match miniaudio.push_playback(mut out, pcm) {
         Error(InvalidState) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     match miniaudio.start_device(mut inp) {
         Error(InvalidState) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     miniaudio.stop_device(mut inp)?
     assert(miniaudio.device_state(mut inp) == Stopped)
     assert(miniaudio.pull_capture(mut inp, mut pcm)? == 0)
     match miniaudio.reopen_device(mut inp, miniaudio.discover(audio, c)?) {
         Error(Unknown(-6)) => {},
-        _ => assert(false),
+        Ok(..)
+            | Error(
+                miniaudio.BadArg
+                    | miniaudio.AllocFail
+                    | miniaudio.BackendError
+                    | miniaudio.InvalidState
+                    | miniaudio.OutOfRange
+                    | miniaudio.Unknown(..),
+            ) => assert(false),
     }
     Ok(())
 }

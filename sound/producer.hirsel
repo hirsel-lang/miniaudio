@@ -214,7 +214,7 @@ pub fn urgent(action: Action) -> bool noalloc {
     match action {
         Stop => true,
         Mute(enabled) => enabled,
-        _ => false
+        sound.Start | sound.Gain(..) | sound.Pan(..) => false
     }
 }
 

@@ -373,7 +373,7 @@ fn law_occupied_voice_reset_matches_fresh_slot() -> Result[(), sound.Error] {
     assert(old == fresh)
     match sound.reset_voice(mut mixer, 2) {
         Error(OutOfRange) => Ok(()),
-        _ => Error(BadArg),
+        Ok(..) | Error(sound.BadArg | sound.OutOfRange) => Error(BadArg),
     }
 }
 

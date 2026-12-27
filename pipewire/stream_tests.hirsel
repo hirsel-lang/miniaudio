@@ -472,7 +472,19 @@ fn lost_snapshots() -> Result[(), pipewire.Error] waits {
             match pipewire.owner_stats(mut s, mut buf) {
                 Error(ServiceError(code)) => assert(code == rc && rc < 0),
                 Error(Protocol) => assert(rc == 2),
-                _ => fail("invalid stats were published"),
+                Ok(..)
+                    | Error(
+                        pipewire.BadArg
+                            | pipewire.InvalidState
+                            | pipewire.MissingDevice
+                            | pipewire.Disconnected
+                            | pipewire.ServiceError(..)
+                            | pipewire.EventLoss
+                            | pipewire.BackendError
+                            | pipewire.Protocol
+                            | pipewire.BadFormat
+                            | pipewire.Limit,
+                    ) => fail("invalid stats were published"),
             }
             assert(buf == list.filled(40, 0u8))
         }
@@ -522,7 +534,19 @@ fn retained_events() -> Result[(), pipewire.Error] waits {
             Error(EventLoss) => assert(field < 5),
             Error(ServiceError(-4)) => assert(field == 5),
             Ok(Empty) => assert(field == 6),
-            _ => fail("wrong retained event result"),
+            Ok(pipewire.Empty | pipewire.More | pipewire.NeedPod(..))
+                | Error(
+                    pipewire.BadArg
+                        | pipewire.InvalidState
+                        | pipewire.MissingDevice
+                        | pipewire.Disconnected
+                        | pipewire.ServiceError(..)
+                        | pipewire.EventLoss
+                        | pipewire.BackendError
+                        | pipewire.Protocol
+                        | pipewire.BadFormat
+                        | pipewire.Limit,
+                ) => fail("wrong retained event result"),
         }
         assert((pipewire.owner_state(s) == Running) == (field == 6))
         if field != 6 {

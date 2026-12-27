@@ -284,7 +284,7 @@ fn owner_law() -> Result[(), coreaudio.Error] waits {
             let code = control(h, op)
             match op {
                 DestroyIO => -71,
-                _ => code
+                coreaudio.SetUsage(..) | coreaudio.StartIO | coreaudio.StopIO => code
             }
         },
         release,

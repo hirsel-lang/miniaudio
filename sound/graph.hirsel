@@ -97,7 +97,12 @@ fn edges(node: Node, none: u64) -> (u64, u64) noalloc {
 fn history(node: Node) -> bool noalloc {
     match node {
         Feedback(input: _, frames: _) => true,
-        _ => false
+        sound.Tap(..)
+            | sound.Scale(..)
+            | sound.Parallel(..)
+            | sound.Bus(..)
+            | sound.Processing(..)
+            | sound.Acoustic(..) => false
     }
 }
 
@@ -127,7 +132,7 @@ fn schedule(nodes: List[Node], out: u64, tracks: u64) -> Result[List[u64], Error
                     return Error(BadArg)
                 }
             },
-            _ => {},
+            sound.Parallel(..) | sound.Bus(..) | sound.Processing(..) | sound.Acoustic(..) => {},
         }
         let (a, b) = edges(nodes[i], i)
         for src in [a, b] {
@@ -151,7 +156,12 @@ fn schedule(nodes: List[Node], out: u64, tracks: u64) -> Result[List[u64], Error
                 let (a, b) = edges(nodes[i], i)
                 let root = match nodes[i] {
                     Tap(_) => true,
-                    _ => history(nodes[i])
+                    sound.Scale(..)
+                        | sound.Parallel(..)
+                        | sound.Bus(..)
+                        | sound.Processing(..)
+                        | sound.Acoustic(..)
+                        | sound.Feedback(..) => history(nodes[i])
                 }
                 if root || (!needed[a] && !needed[b]) {
                     list.push(mut order, i)
@@ -170,7 +180,12 @@ fn schedule(nodes: List[Node], out: u64, tracks: u64) -> Result[List[u64], Error
 fn sole(nodes: List[Node], readers: List[u64], i: u64) -> bool noalloc {
     match nodes[i] {
         Tap(_) => readers[i] == 1,
-        _ => false
+        sound.Scale(..)
+            | sound.Parallel(..)
+            | sound.Bus(..)
+            | sound.Processing(..)
+            | sound.Acoustic(..)
+            | sound.Feedback(..) => false
     }
 }
 
@@ -226,7 +241,11 @@ fn steps(nodes: List[Node], sequence: List[u64], out: u64) -> List[Step] {
             } else {
                 None
             },
-            _ => None,
+            sound.Tap(..)
+                | sound.Parallel(..)
+                | sound.Processing(..)
+                | sound.Acoustic(..)
+                | sound.Feedback(..) => None,
         }
         if let Some((tap, base)) = direct && sole(nodes, readers, tap) {
             folded[tap] = true
@@ -318,7 +337,12 @@ fn tail(graph: Routing) -> u64 noalloc {
         let op = graph.ops[k - 1]
         match op.node {
             Tap(_) => {},
-            _ => return k,
+            sound.Scale(..)
+                | sound.Parallel(..)
+                | sound.Bus(..)
+                | sound.Processing(..)
+                | sound.Acoustic(..)
+                | sound.Feedback(..) => return k,
         }
         if op.dst != graph.out {
             return k
@@ -387,7 +411,12 @@ pub fn route(
         }
         latency[i] = match node {
             Processing(input: _, frames: _) => path + frames,
-            _ => path,
+            sound.Tap(..)
+                | sound.Scale(..)
+                | sound.Parallel(..)
+                | sound.Bus(..)
+                | sound.Acoustic(..)
+                | sound.Feedback(..) => path,
         }
         list.push(
             mut graph.ops,
@@ -395,7 +424,12 @@ pub fn route(
                 node: node,
                 early: match node {
                     Tap(slot) => places[slot],
-                    _ => None,
+                    sound.Scale(..)
+                        | sound.Parallel(..)
+                        | sound.Bus(..)
+                        | sound.Processing(..)
+                        | sound.Acoustic(..)
+                        | sound.Feedback(..) => None,
                 },
                 a: assigned[a] * dsp.STRIDE,
                 b: assigned[b] * dsp.STRIDE,
