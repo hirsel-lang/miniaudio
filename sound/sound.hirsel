@@ -351,10 +351,24 @@ fn spatialize(
     to: u64,
     add: bool,
 ) noalloc {
-    if !v.use_hrtf && dsp.bypassed(v.lp) {
+    if v.use_hrtf || !dsp.bypassed(v.lp) {
+        shape(mut v, mut line, mut fan, fade, mono, mut out, to, add)
+    } else {
         place(mut v, mono, mut out, to, add)
-        return
     }
+}
+
+/// Runs a voice's filter and HRTF block by block.
+fn shape(
+    mut v: Voice,
+    mut line: Bytes,
+    mut fan: dsp.Fan,
+    fade: f32,
+    mono: Bytes,
+    mut out: Bytes,
+    to: u64,
+    add: bool,
+) noalloc {
     let mut done = 0u64
     while done < list.len(mono) {
         let end = order.min(list.len(mono), done + dsp.BLOCK * 4)
@@ -375,8 +389,17 @@ fn spatialize(
     }
 }
 
-/// Pans mono samples, easing toward the voice's target gains first.
+/// Pans mono samples.
 fn place(mut v: Voice, mono: Bytes, mut out: Bytes, to: u64, add: bool) noalloc {
+    if v.remaining > 0 {
+        ease(mut v, mono, mut out, to, add)
+    } else {
+        dsp.pan(mono, mut out, to, (v.current_l, v.current_r), (v.gain, v.gain), add)
+    }
+}
+
+/// Pans mono samples, easing toward the voice's target gains first.
+fn ease(mut v: Voice, mono: Bytes, mut out: Bytes, to: u64, add: bool) noalloc {
     let eased = order.min(list.len(mono) / 4, v.remaining)
     for i in 0u64 .. eased {
         let (l, r) = next_gain(mut v)
@@ -384,14 +407,8 @@ fn place(mut v: Voice, mono: Bytes, mut out: Bytes, to: u64, add: bool) noalloc 
         dsp.put(mut out, to + i * 8, x * l * v.gain, add)
         dsp.put(mut out, to + i * 8 + 4, x * r * v.gain, add)
     }
-    dsp.pan(
-        list.slice(mono, eased * 4, list.len(mono)),
-        mut out,
-        to + eased * 8,
-        (v.current_l, v.current_r),
-        (v.gain, v.gain),
-        add,
-    )
+    let rest = list.slice(mono, eased * 4, list.len(mono))
+    dsp.pan(rest, mut out, to + eased * 8, (v.current_l, v.current_r), (v.gain, v.gain), add)
 }
 
 fn render_into(
