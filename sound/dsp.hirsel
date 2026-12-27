@@ -212,15 +212,15 @@ pub fn exchange(mut line: Bytes, at: u64, mut blocks: Bytes, from: u64, to: u64,
 }
 
 /// Adds planar channels to stereo frames at to: (left, right) * gain.
-fn weave(left: List[f32], right: List[f32], mut out: Bytes, to: u64, n: u64, gain: f32) noalloc {
+fn weave(left: Frames, right: Frames, mut out: Bytes, to: u64, n: u64, gain: f32) noalloc {
     let level: F8 = simd.splat(gain)
     let even: B32 = simd.cast((simd.from(EVEN) : U8))
     let odd: B32 = simd.cast((simd.from(ODD) : U8))
     for i in 0u64 .. n / 4 {
         let q = int.wrapping_add(to, int.wrapping_mul(i, 32))
         let a = simd.from_bits((simd.cast((list.lanes(out, q) : B32)) : U8))
-        let l: B16 = simd.cast(simd.to_bits((list.lanes(left, i * 4) : F4)))
-        let r: B16 = simd.cast(simd.to_bits((list.lanes(right, i * 4) : F4)))
+        let l: B16 = simd.cast(simd.to_bits((inline.lanes(left, i * 4) : F4)))
+        let r: B16 = simd.cast(simd.to_bits((inline.lanes(right, i * 4) : F4)))
         let x = simd.from_bits((simd.cast(simd.swizzle(l, even) | simd.swizzle(r, odd)) : U8))
         let y = simd.add(a, simd.mul(x, level))
         list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y)) : B32))
@@ -287,9 +287,16 @@ pub fn filter(mut lp: LowPass, mono: Bytes, mut line: Bytes) noalloc {
     lp.z2 = z2
 }
 
-/// One ear: four parallel combs, then two all-passes, with every delay line in one list.
+/// The delay lines of one ear, end to end. Their length is fixed, and a whole packet still fits at
+/// position 8191, so a masked index needs no bounds check.
+type Lines = Inline[f32, 8200]
+
+/// One channel of a block, with the same room after position 511.
+type Frames = Inline[f32, 520]
+
+/// One ear: four parallel combs, then two all-passes. samples holds one element.
 type Bank: send {
-    samples: List[f32],
+    samples: List[Lines],
     starts: Inline[u64, 6],
     sizes: Inline[u64, 6],
     cursors: Inline[u64, 6],
@@ -301,9 +308,9 @@ pub opaque type Reverb: send {
     left: Bank,
     right: Bank,
     send: f32,
-    mono: List[f32],
-    wet_left: List[f32],
-    wet_right: List[f32],
+    mono: List[Frames],
+    wet_left: List[Frames],
+    wet_right: List[Frames],
 }
 
 fn bank(sizes: Inline[u64, 6]) -> Bank {
@@ -314,7 +321,7 @@ fn bank(sizes: Inline[u64, 6]) -> Bank {
         total += sizes[i]
     }
     Bank(
-        samples: silence(total),
+        samples: list.filled(1, [0.0f32; 8200]),
         starts: starts,
         sizes: sizes,
         cursors: [0; 6],
@@ -328,9 +335,9 @@ pub fn reverb() -> Reverb {
         left: bank([1116, 1188, 1277, 1356, 556, 441]),
         right: bank([1139, 1211, 1300, 1379, 579, 464]),
         send: 0.0,
-        mono: silence(BLOCK),
-        wet_left: silence(BLOCK),
-        wet_right: silence(BLOCK),
+        mono: list.filled(1, [0.0f32; 520]),
+        wet_left: list.filled(1, [0.0f32; 520]),
+        wet_right: list.filled(1, [0.0f32; 520]),
     )
     set_reverb(mut rev, 0.0, 0.5)
     rev
@@ -350,8 +357,8 @@ pub fn set_reverb(mut rev: Reverb, send: f32, decay: f32) noalloc {
     }
 }
 
-/// Runs the four combs side by side, four frames at a time.
-fn combs(mut b: Bank, input: List[f32], mut out: List[f32], n: u64) noalloc {
+/// Runs the four combs side by side, eight frames at a time.
+fn combs(mut b: Bank, input: Frames, mut out: Frames, n: u64) noalloc {
     let warm: F4 = simd.splat(0.8)
     let cool: F4 = simd.splat(0.2)
     let zero: F4 = simd.splat(0.0)
@@ -371,61 +378,131 @@ fn combs(mut b: Bank, input: List[f32], mut out: List[f32], n: u64) noalloc {
         let c1 = b.starts[1] + b.cursors[1]
         let c2 = b.starts[2] + b.cursors[2]
         let c3 = b.starts[3] + b.cursors[3]
-        for i in 0u64 .. run / 4 {
-            let at = i * 4
-            let next: F4 = list.lanes(input, int.wrapping_add(done, at))
-            let _: F4 = list.lanes(out, int.wrapping_add(done, at))
-            let p0: F4 = list.lanes(b.samples, int.wrapping_add(c0, at))
-            let p1: F4 = list.lanes(b.samples, int.wrapping_add(c1, at))
-            let p2: F4 = list.lanes(b.samples, int.wrapping_add(c2, at))
-            let p3: F4 = list.lanes(b.samples, int.wrapping_add(c3, at))
-            let total = simd.add(simd.add(simd.add(simd.add(zero, p0), p1), p2), p3)
-            list.set_lanes(mut out, int.wrapping_add(done, at), total)
-            let qt0 = simd.shuffle(p0, p1, [0, 4, 1, 5])
-            let qt1 = simd.shuffle(p0, p1, [2, 6, 3, 7])
-            let qt2 = simd.shuffle(p2, p3, [0, 4, 1, 5])
-            let qt3 = simd.shuffle(p2, p3, [2, 6, 3, 7])
-            let q0 = simd.shuffle(qt0, qt2, [0, 1, 4, 5])
-            let q1 = simd.shuffle(qt0, qt2, [2, 3, 6, 7])
-            let q2 = simd.shuffle(qt1, qt3, [0, 1, 4, 5])
-            let q3 = simd.shuffle(qt1, qt3, [2, 3, 6, 7])
-            let d0 = simd.add(simd.mul(q0, warm), simd.mul(damped, cool))
-            let d1 = simd.add(simd.mul(q1, warm), simd.mul(d0, cool))
-            let d2 = simd.add(simd.mul(q2, warm), simd.mul(d1, cool))
-            let d3 = simd.add(simd.mul(q3, warm), simd.mul(d2, cool))
-            damped = d3
-            let wt0 = simd.shuffle(d0, d1, [0, 4, 1, 5])
-            let wt1 = simd.shuffle(d0, d1, [2, 6, 3, 7])
-            let wt2 = simd.shuffle(d2, d3, [0, 4, 1, 5])
-            let wt3 = simd.shuffle(d2, d3, [2, 6, 3, 7])
-            let w0 = simd.shuffle(wt0, wt2, [0, 1, 4, 5])
-            let w1 = simd.shuffle(wt0, wt2, [2, 3, 6, 7])
-            let w2 = simd.shuffle(wt1, wt3, [0, 1, 4, 5])
-            let w3 = simd.shuffle(wt1, wt3, [2, 3, 6, 7])
-            list.set_lanes(
-                mut b.samples,
-                int.wrapping_add(c0, at),
-                simd.add(next, simd.mul(w0, fed0)),
+        for i in 0u64 .. run / 8 {
+            let at = i * 8
+            let i0 = int.wrapping_add(c0, at) & 8191
+            let i1 = int.wrapping_add(c1, at) & 8191
+            let i2 = int.wrapping_add(c2, at) & 8191
+            let i3 = int.wrapping_add(c3, at) & 8191
+            let to = int.wrapping_add(done, at) & 511
+            let p0: F4 = inline.lanes(b.samples[0], i0)
+            let p1: F4 = inline.lanes(b.samples[0], i1)
+            let p2: F4 = inline.lanes(b.samples[0], i2)
+            let p3: F4 = inline.lanes(b.samples[0], i3)
+            let q0: F4 = inline.lanes(b.samples[0], i0 + 4)
+            let q1: F4 = inline.lanes(b.samples[0], i1 + 4)
+            let q2: F4 = inline.lanes(b.samples[0], i2 + 4)
+            let q3: F4 = inline.lanes(b.samples[0], i3 + 4)
+            inline.set_lanes(
+                mut out,
+                to,
+                simd.add(simd.add(simd.add(simd.add(zero, p0), p1), p2), p3),
             )
-            list.set_lanes(
-                mut b.samples,
-                int.wrapping_add(c1, at),
-                simd.add(next, simd.mul(w1, fed1)),
+            inline.set_lanes(
+                mut out,
+                to + 4,
+                simd.add(simd.add(simd.add(simd.add(zero, q0), q1), q2), q3),
             )
-            list.set_lanes(
-                mut b.samples,
-                int.wrapping_add(c2, at),
-                simd.add(next, simd.mul(w2, fed2)),
+            let sa = simd.shuffle(p0, p1, [0, 4, 1, 5])
+            let sb = simd.shuffle(p0, p1, [2, 6, 3, 7])
+            let sc = simd.shuffle(p2, p3, [0, 4, 1, 5])
+            let sd = simd.shuffle(p2, p3, [2, 6, 3, 7])
+            let s0 = simd.add(
+                simd.mul(simd.shuffle(sa, sc, [0, 1, 4, 5]), warm),
+                simd.mul(damped, cool),
             )
-            list.set_lanes(
-                mut b.samples,
-                int.wrapping_add(c3, at),
-                simd.add(next, simd.mul(w3, fed3)),
+            let s1 = simd.add(
+                simd.mul(simd.shuffle(sa, sc, [2, 3, 6, 7]), warm),
+                simd.mul(s0, cool),
             )
+            let s2 = simd.add(
+                simd.mul(simd.shuffle(sb, sd, [0, 1, 4, 5]), warm),
+                simd.mul(s1, cool),
+            )
+            let s3 = simd.add(
+                simd.mul(simd.shuffle(sb, sd, [2, 3, 6, 7]), warm),
+                simd.mul(s2, cool),
+            )
+            let se = simd.shuffle(s0, s1, [0, 4, 1, 5])
+            let sf = simd.shuffle(s0, s1, [2, 6, 3, 7])
+            let sg = simd.shuffle(s2, s3, [0, 4, 1, 5])
+            let sh = simd.shuffle(s2, s3, [2, 6, 3, 7])
+            let ta = simd.shuffle(q0, q1, [0, 4, 1, 5])
+            let tb = simd.shuffle(q0, q1, [2, 6, 3, 7])
+            let tc = simd.shuffle(q2, q3, [0, 4, 1, 5])
+            let td = simd.shuffle(q2, q3, [2, 6, 3, 7])
+            let t0 = simd.add(
+                simd.mul(simd.shuffle(ta, tc, [0, 1, 4, 5]), warm),
+                simd.mul(s3, cool),
+            )
+            let t1 = simd.add(
+                simd.mul(simd.shuffle(ta, tc, [2, 3, 6, 7]), warm),
+                simd.mul(t0, cool),
+            )
+            let t2 = simd.add(
+                simd.mul(simd.shuffle(tb, td, [0, 1, 4, 5]), warm),
+                simd.mul(t1, cool),
+            )
+            let t3 = simd.add(
+                simd.mul(simd.shuffle(tb, td, [2, 3, 6, 7]), warm),
+                simd.mul(t2, cool),
+            )
+            let te = simd.shuffle(t0, t1, [0, 4, 1, 5])
+            let tf = simd.shuffle(t0, t1, [2, 6, 3, 7])
+            let tg = simd.shuffle(t2, t3, [0, 4, 1, 5])
+            let th = simd.shuffle(t2, t3, [2, 6, 3, 7])
+            let x: F4 = inline.lanes(input, to)
+            let y: F4 = inline.lanes(input, to + 4)
+            inline.set_lanes(
+                mut b.samples[0],
+                i0,
+                simd.add(x, simd.mul(simd.shuffle(se, sg, [0, 1, 4, 5]), fed0)),
+            )
+            inline.set_lanes(
+                mut b.samples[0],
+                i1,
+                simd.add(x, simd.mul(simd.shuffle(se, sg, [2, 3, 6, 7]), fed1)),
+            )
+            inline.set_lanes(
+                mut b.samples[0],
+                i2,
+                simd.add(x, simd.mul(simd.shuffle(sf, sh, [0, 1, 4, 5]), fed2)),
+            )
+            inline.set_lanes(
+                mut b.samples[0],
+                i3,
+                simd.add(x, simd.mul(simd.shuffle(sf, sh, [2, 3, 6, 7]), fed3)),
+            )
+            inline.set_lanes(
+                mut b.samples[0],
+                i0 + 4,
+                simd.add(y, simd.mul(simd.shuffle(te, tg, [0, 1, 4, 5]), fed0)),
+            )
+            inline.set_lanes(
+                mut b.samples[0],
+                i1 + 4,
+                simd.add(y, simd.mul(simd.shuffle(te, tg, [2, 3, 6, 7]), fed1)),
+            )
+            inline.set_lanes(
+                mut b.samples[0],
+                i2 + 4,
+                simd.add(y, simd.mul(simd.shuffle(tf, th, [0, 1, 4, 5]), fed2)),
+            )
+            inline.set_lanes(
+                mut b.samples[0],
+                i3 + 4,
+                simd.add(y, simd.mul(simd.shuffle(tf, th, [2, 3, 6, 7]), fed3)),
+            )
+            damped = t3
         }
-        for i in run / 4 * 4 .. run {
+        for i in run / 8 * 8 .. run {
             let p: F4 = simd
-                .from([b.samples[c0 + i], b.samples[c1 + i], b.samples[c2 + i], b.samples[c3 + i]])
+                .from([
+                b.samples[0][c0 + i],
+                b.samples[0][c1 + i],
+                b.samples[0][c2 + i],
+                b.samples[0][c3 + i],
+            ])
             out[
                 done + i
             ] = 0.0
@@ -436,10 +513,10 @@ fn combs(mut b: Bank, input: List[f32], mut out: List[f32], n: u64) noalloc {
             damped = simd.add(simd.mul(p, warm), simd.mul(damped, cool))
             let next: F4 = simd.splat(input[done + i])
             let w = simd.add(next, simd.mul(damped, fed))
-            b.samples[c0 + i] = simd.extract(w, 0)
-            b.samples[c1 + i] = simd.extract(w, 1)
-            b.samples[c2 + i] = simd.extract(w, 2)
-            b.samples[c3 + i] = simd.extract(w, 3)
+            b.samples[0][c0 + i] = simd.extract(w, 0)
+            b.samples[0][c1 + i] = simd.extract(w, 1)
+            b.samples[0][c2 + i] = simd.extract(w, 2)
+            b.samples[0][c3 + i] = simd.extract(w, 3)
         }
         done += run
         for k in 0u64 .. 4 {
@@ -455,7 +532,7 @@ fn combs(mut b: Bank, input: List[f32], mut out: List[f32], n: u64) noalloc {
     ]
 }
 
-fn all_pass(mut b: Bank, k: u64, mut signal: List[f32], n: u64) noalloc {
+fn all_pass(mut b: Bank, k: u64, mut signal: Frames, n: u64) noalloc {
     let half: F8 = simd.splat(0.5)
     let mut done = 0u64
     while done < n {
@@ -464,15 +541,15 @@ fn all_pass(mut b: Bank, k: u64, mut signal: List[f32], n: u64) noalloc {
         for i in 0u64 .. run / 8 {
             let p = start + i * 8
             let q = done + i * 8
-            let previous: F8 = list.lanes(b.samples, p)
-            let input: F8 = list.lanes(signal, q)
-            list.set_lanes(mut b.samples, p, simd.add(input, simd.mul(previous, half)))
-            list.set_lanes(mut signal, q, simd.sub(previous, input))
+            let previous: F8 = inline.lanes(b.samples[0], p)
+            let input: F8 = inline.lanes(signal, q)
+            inline.set_lanes(mut b.samples[0], p, simd.add(input, simd.mul(previous, half)))
+            inline.set_lanes(mut signal, q, simd.sub(previous, input))
         }
         for i in run / 8 * 8 .. run {
-            let previous = b.samples[start + i]
+            let previous = b.samples[0][start + i]
             let input = signal[done + i]
-            b.samples[start + i] = input + previous * 0.5
+            b.samples[0][start + i] = input + previous * 0.5
             signal[done + i] = previous - input
         }
         done += run
@@ -480,7 +557,7 @@ fn all_pass(mut b: Bank, k: u64, mut signal: List[f32], n: u64) noalloc {
     }
 }
 
-fn wet(mut b: Bank, input: List[f32], mut out: List[f32], n: u64) noalloc {
+fn wet(mut b: Bank, input: Frames, mut out: Frames, n: u64) noalloc {
     combs(mut b, input, mut out, n)
     all_pass(mut b, 4, mut out, n)
     all_pass(mut b, 5, mut out, n)
@@ -499,18 +576,18 @@ pub fn apply_reverb(mut rev: Reverb, mut out: Bytes, at: u64, n: u64) noalloc {
         let b = simd.from_bits((simd.cast((list.lanes(out, q + 32) : B32)) : U8))
         let left = simd.shuffle(a, b, [0, 2, 4, 6, 8, 10, 12, 14])
         let right = simd.shuffle(a, b, [1, 3, 5, 7, 9, 11, 13, 15])
-        list.set_lanes(mut rev.mono, i * 8, simd.mul(simd.add(left, right), quarter))
+        inline.set_lanes(mut rev.mono[0], i * 8, simd.mul(simd.add(left, right), quarter))
     }
     for i in n / 8 * 8 .. n {
         let q = at + i * 8
-        rev.mono[
+        rev.mono[0][
             i
         ] = (float.from_bits32(list.word_le(out, q)) + float.from_bits32(list.word_le(out, q + 4)))
             * 0.25
     }
-    wet(mut rev.left, rev.mono, mut rev.wet_left, n)
-    wet(mut rev.right, rev.mono, mut rev.wet_right, n)
-    weave(rev.wet_left, rev.wet_right, mut out, at, n, rev.send)
+    wet(mut rev.left, rev.mono[0], mut rev.wet_left[0], n)
+    wet(mut rev.right, rev.mono[0], mut rev.wet_right[0], n)
+    weave(rev.wet_left[0], rev.wet_right[0], mut out, at, n, rev.send)
 }
 
 pub opaque type HrtfTable: send {
