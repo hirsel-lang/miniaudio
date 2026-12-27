@@ -317,23 +317,34 @@ pub fn enqueue(mut p: Producer, event: Event) -> Result[(), Error] noalloc {
 }
 
 fn convert(mut p: Producer, mut dst: Bytes, frames: u64) noalloc {
+    let device = p.clock.rate
+    let rate: f32 = float.from_int(device)
+    let mut phase = p.phase
+    let (a0, b0) = p.previous
+    let (x0, y0) = p.current
+    let mut a = a0
+    let mut b = b0
+    let mut x = x0
+    let mut y = y0
     let mut at = 0u64
     for i in 0u64 .. frames {
-        p.phase += SAMPLE_RATE
-        while p.phase >= p.clock.rate {
-            p.phase -= p.clock.rate
-            p.previous = p.current
-            p.current = (read_pcm(p.scratch, at), read_pcm(p.scratch, at + 4))
+        phase += SAMPLE_RATE
+        while phase >= device {
+            phase -= device
+            a = x
+            b = y
+            x = read_pcm(p.scratch, at)
+            y = read_pcm(p.scratch, at + 4)
             at += 8
         }
-        let (a, b) = p.previous
-        let (x, y) = p.current
-        let part: f32 = float.from_int(p.phase)
-        let rate: f32 = float.from_int(p.clock.rate)
+        let part: f32 = float.from_int(phase)
         let t = part / rate
         write_pcm(mut dst, i * 8, a + (x - a) * t)
         write_pcm(mut dst, i * 8 + 4, b + (y - b) * t)
     }
+    p.phase = phase
+    p.previous = (a, b)
+    p.current = (x, y)
 }
 
 /// Produce one device block or advance over already-silent hardware time.
