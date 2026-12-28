@@ -1,0 +1,246 @@
+//! Shared-mode WASAPI endpoints and streams.
+
+pub type Error = BadArg | InvalidState | Missing | AccessDenied | Protocol | BackendError(i32)
+
+pub type DeviceTarget: send = SystemDefault | Id(String)
+
+pub type DeviceState: key + send = Running | Lost
+
+pub type Endpoint: send {
+    id: String,
+    name: String,
+    playback: bool,
+    is_default: bool,
+    channels: u64,
+    sample_rate: u64,
+}
+
+const SHORT_BUFFER: i32 = -2147024774
+
+const ACCESS_DENIED: i32 = -2147024891
+
+const NOT_FOUND: i32 = -2147023728
+
+const DEVICE_INVALIDATED: i32 = -2004287484
+
+const SERVICE_NOT_RUNNING: i32 = -2004287472
+
+const SERVICE_NOT_ACTIVE: i32 = -2147023834
+
+resource type Stream: send {
+    f: Foreign[miniaudio.Audio],
+    p: foreign.Ptr[miniaudio.DeviceHandle],
+} drop(r) {
+    service.stream_release(r.f, r.p)
+}
+
+pub opaque type LiveSession: send {
+    stream: Stream,
+    playback: bool,
+    follows_default: bool,
+    id: String,
+    state: DeviceState,
+}
+
+fn failure(status: i32) -> Error {
+    if status == NOT_FOUND || status == DEVICE_INVALIDATED {
+        Missing
+    } else if status == ACCESS_DENIED {
+        AccessDenied
+    } else {
+        BackendError(status)
+    }
+}
+
+fn take_u32(raw: Bytes, mut at: u64) -> Result[u64, Error] {
+    if list.len(raw) - at < 4 {
+        return Error(Protocol)
+    }
+    let value: u32 = list.word_le(raw, at)
+    at += 4
+    Ok(int.widen(value))
+}
+
+fn take_text(raw: Bytes, mut at: u64) -> Result[String, Error] {
+    let n = take_u32(raw, mut at)?
+    if list.len(raw) - at < n {
+        return Error(Protocol)
+    }
+    let start = at
+    at += n
+    Ok(string.from_utf8(clone(list.slice(raw, start, at))) ?=> |_| Protocol)
+}
+
+fn decode(raw: Bytes) -> Result[List[Endpoint], Error] {
+    let mut at = 0u64
+    let count = take_u32(raw, mut at)?
+    let mut found: List[Endpoint] = []
+    for _ in 0u64 .. count {
+        let flow = take_u32(raw, mut at)?
+        let standard = take_u32(raw, mut at)?
+        let channels = take_u32(raw, mut at)?
+        let rate = take_u32(raw, mut at)?
+        let id = take_text(raw, mut at)?
+        let name = take_text(raw, mut at)?
+        list.push(
+            mut found,
+            Endpoint(
+                id: take id,
+                name: take name,
+                playback: flow == 0,
+                is_default: standard != 0,
+                channels: channels,
+                sample_rate: rate,
+            ),
+        )
+    }
+    Ok(take found)
+}
+
+/// Active endpoints in both directions. A stopped audio service has none.
+pub fn endpoints(f: Foreign[miniaudio.Audio]) -> Result[List[Endpoint], Error] waits {
+    let mut size = 65536u64
+    loop {
+        let mut raw = list.filled(size, 0u8)
+        let status = service.endpoints(f, mut raw)
+        if status >= 0 {
+            let used: u64 = int.narrow(status)
+            return decode(list.slice(raw, 0, order.min(used, size)))
+        }
+        if status == SERVICE_NOT_RUNNING || status == SERVICE_NOT_ACTIVE {
+            return Ok([])
+        }
+        if status != SHORT_BUFFER || size >= 1048576 {
+            return Error(failure(status))
+        }
+        size *= 2
+    }
+}
+
+/// Opens the endpoint, queues `primed` and starts the stream.
+pub fn open_live(
+    f: Foreign[miniaudio.Audio],
+    playback: bool,
+    target: DeviceTarget,
+    capacity: u64,
+    primed: Bytes,
+) -> Result[LiveSession, Error] waits {
+    let mut id = ""
+    let mut follows_default = false
+    match target {
+        Id(name) => {
+            id = string.from(name)
+        },
+        SystemDefault => {
+            follows_default = true
+            for e in endpoints(f)? {
+                if e.playback == playback && e.is_default {
+                    id = string.from(e.id)
+                }
+            }
+        },
+    }
+    if string.is_empty(id) {
+        return Error(Missing)
+    }
+    let mut status: List[i32] = [0]
+    let Some(p) = service.endpoint_open(
+        f,
+        if playback {
+            1
+        } else {
+            0
+        },
+        capacity,
+        string.as_bytes(id),
+        mut status,
+    ) else {
+        return Error(failure(status[0]))
+    }
+    let stream = match Stream(f: f, p: p) {
+        Ok(take s) => take s,
+        Error((_, (grant, raw))) => {
+            service.stream_release(grant, raw)
+            return Error(InvalidState)
+        },
+    }
+    if playback {
+        let queued = service.push(stream.f, stream.p, primed)
+        if queued < 0 {
+            return Error(BackendError(queued))
+        }
+    }
+    let started = service.start_io(stream.f, stream.p)
+    if started < 0 {
+        return Error(failure(started))
+    }
+    Ok(LiveSession(
+        stream: take stream,
+        playback: playback,
+        follows_default: follows_default,
+        id: take id,
+        state: Running,
+    ))
+}
+
+fn moved(mut s: LiveSession, status: i32) -> Result[u64, Error] {
+    if status < 0 {
+        s.state = Lost
+        return Error(BackendError(status))
+    }
+    Ok(int.narrow(status))
+}
+
+pub fn push_live(mut s: LiveSession, pcm: Bytes) -> Result[u64, Error] {
+    if s.state == Lost {
+        return Error(InvalidState)
+    }
+    let status = service.push(s.stream.f, s.stream.p, pcm)
+    moved(mut s, status)
+}
+
+pub fn pull_live(mut s: LiveSession, mut pcm: Bytes) -> Result[u64, Error] {
+    if s.state == Lost {
+        return Error(InvalidState)
+    }
+    let status = service.pull(s.stream.f, s.stream.p, mut pcm)
+    moved(mut s, status)
+}
+
+pub fn live_stats_into(mut s: LiveSession, mut out: Bytes) -> Result[DeviceState, Error] {
+    let status = service.stats(s.stream.f, s.stream.p, mut out)
+    if status != 0 {
+        s.state = Lost
+    }
+    if status < 0 {
+        return Error(BackendError(status))
+    }
+    Ok(s.state)
+}
+
+/// Checks that the endpoint is still present, and still the default if it was opened as such.
+pub fn service_live(mut s: LiveSession) -> DeviceState waits {
+    if s.state == Lost {
+        return Lost
+    }
+    let mut present = false
+    if let Ok(found) = endpoints(s.stream.f) {
+        for e in found {
+            if e.playback == s.playback && e.id == s.id {
+                present = e.is_default || !s.follows_default
+            }
+        }
+    }
+    if !present {
+        s.state = Lost
+    }
+    s.state
+}
+
+pub fn stop_live(mut s: LiveSession) -> Result[(), Error] waits {
+    let status = service.stop(s.stream.f, s.stream.p)
+    if status < 0 {
+        return Error(BackendError(status))
+    }
+    Ok(())
+}

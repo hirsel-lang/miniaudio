@@ -111,6 +111,7 @@ fn law_backend_availability_reporting(
     let host_is_native = match avail.host_backend {
         PipeWire => true,
         CoreAudio => true,
+        Wasapi => true,
         Null => false,
     }
     assert(host_is_native)

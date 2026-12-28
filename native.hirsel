@@ -105,3 +105,13 @@ pub fn text_utf8(
     text: foreign.Ptr[coreaudio.CFText],
     mut out: Bytes,
 ) -> u8 waits
+
+pub fn endpoints(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+
+pub fn endpoint_open(
+    f: Foreign[miniaudio.Audio],
+    direction: u32,
+    capacity: u64,
+    endpoint: Bytes,
+    mut status: List[i32],
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits

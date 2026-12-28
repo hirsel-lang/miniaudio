@@ -21,7 +21,7 @@ pub type DeviceTarget: send = SystemDefault | Id(String)
 pub type DeviceState: key + send = Stopped | Running | Lost
 
 /// Native audio backend identifier.
-pub type Backend: key = Null | PipeWire | CoreAudio
+pub type Backend: key = Null | PipeWire | CoreAudio | Wasapi
 
 /// Direction of an enumerated native audio endpoint.
 pub type DeviceDirection: key = Output | Input
@@ -74,6 +74,7 @@ pub type DeviceList {
 type Session: send {
     pw: Option[pipewire.LiveSession],
     hal: Option[coreaudio.LiveSession],
+    win: Option[wasapi.LiveSession],
 }
 
 pub type Context: send {
@@ -103,7 +104,7 @@ pub opaque type Device: send {
 }
 
 fn empty() -> Session {
-    Session(pw: None, hal: None)
+    Session(pw: None, hal: None, win: None)
 }
 
 fn zero() -> DeviceStats {
@@ -252,8 +253,18 @@ fn hal_error(take e: coreaudio.Error) -> Error {
     }
 }
 
+fn win_error(take e: wasapi.Error) -> Error {
+    match e {
+        Missing => Unknown(-6),
+        AccessDenied => Unknown(-7),
+        BadArg => BadArg,
+        InvalidState => InvalidState,
+        wasapi.Protocol | wasapi.BackendError(..) => BackendError,
+    }
+}
+
 /// Linux snapshots PipeWire endpoints. An absent daemon leaves the null backend usable.
-/// macOS queries CoreAudio on each enumeration.
+/// macOS and Windows query the system on each enumeration.
 pub fn discover(audio: Foreign[Audio], clock: Clock) -> Result[Context, Error] waits {
     let registry: Option[pipewire.Inventory] = if target.os == (Linux : target.Os) {
         pipewire.inventory_if_present(audio) ?=> pw_error
@@ -295,8 +306,8 @@ fn start_session(dev: Device, playback: bool) -> Result[Session, Error] waits {
             }
             std.clock.sleep_ns(clock, 1000000)
         }
-        Ok(Session(pw: Some(take s), hal: None))
-    } else {
+        Ok(Session(pw: Some(take s), hal: None, win: None))
+    } else if target.os == (Macos : target.Os) {
         let pick: coreaudio.DeviceTarget = match dev.target {
             SystemDefault => SystemDefault,
             Id(id) => Id(string.from(id)),
@@ -320,7 +331,14 @@ fn start_session(dev: Device, playback: bool) -> Result[Session, Error] waits {
             return Error(BackendError)
         }
         let s = coreaudio.open_live(dev.context.audio, take d) ?=> hal_error
-        Ok(Session(pw: None, hal: Some(take s)))
+        Ok(Session(pw: None, hal: Some(take s), win: None))
+    } else {
+        let pick: wasapi.DeviceTarget = match dev.target {
+            SystemDefault => SystemDefault,
+            Id(id) => Id(string.from(id)),
+        }
+        let s = wasapi.open_live(dev.context.audio, playback, pick, dev.capacity, pcm) ?=> win_error
+        Ok(Session(pw: None, hal: None, win: Some(take s)))
     }
 }
 
@@ -379,9 +397,15 @@ pub fn push_playback(mut dev: Device, pcm: Bytes) -> Result[u64, Error] {
         } else {
             return Error(InvalidState)
         }
-    } else {
+    } else if target.os == (Macos : target.Os) {
         if let Some(mut s) = dev.output.hal {
             coreaudio.push_live(mut s, pcm) ?=> hal_error
+        } else {
+            return Error(InvalidState)
+        }
+    } else {
+        if let Some(mut s) = dev.output.win {
+            wasapi.push_live(mut s, pcm) ?=> win_error
         } else {
             return Error(InvalidState)
         }
@@ -419,9 +443,15 @@ pub fn pull_capture(mut dev: Device, mut pcm: Bytes) -> Result[u64, Error] {
         } else {
             return Error(InvalidState)
         }
-    } else {
+    } else if target.os == (Macos : target.Os) {
         if let Some(mut s) = dev.input.hal {
             Ok(coreaudio.pull_live(mut s, mut pcm) ?=> hal_error)
+        } else {
+            return Error(InvalidState)
+        }
+    } else {
+        if let Some(mut s) = dev.input.win {
+            Ok(wasapi.pull_live(mut s, mut pcm) ?=> win_error)
         } else {
             return Error(InvalidState)
         }
@@ -447,10 +477,14 @@ fn snapshot(mut s: Session, mut out: Bytes) -> Result[bool, Error] {
             let _ = pipewire.live_stats_into(mut p, mut out) ?=> pw_error
             return Ok(pipewire.live_state(p) == Lost)
         }
-    } else {
+    } else if target.os == (Macos : target.Os) {
         if let Some(mut p) = s.hal {
             let _ = coreaudio.live_stats_into(mut p, mut out) ?=> hal_error
             return Ok(coreaudio.live_state(p) == Lost)
+        }
+    } else {
+        if let Some(mut p) = s.win {
+            return Ok((wasapi.live_stats_into(mut p, mut out) ?=> win_error) == Lost)
         }
     }
     Error(InvalidState)
@@ -520,6 +554,17 @@ pub fn refresh_device(mut dev: Device) -> DeviceState waits {
                 dev.state = Lost
             }
         }
+    } else if target.os == (Windows : target.Os) {
+        if let Some(mut out) = dev.output.win {
+            if wasapi.service_live(mut out) == Lost {
+                dev.state = Lost
+            }
+        }
+        if let Some(mut input) = dev.input.win {
+            if wasapi.service_live(mut input) == Lost {
+                dev.state = Lost
+            }
+        }
     }
     dev.state
 }
@@ -543,9 +588,13 @@ fn stop(mut s: Session) -> Result[(), Error] waits {
         if let Some(mut p) = s.pw {
             pipewire.stop_live(mut p) ?=> pw_error
         }
-    } else {
+    } else if target.os == (Macos : target.Os) {
         if let Some(mut p) = s.hal {
             coreaudio.stop_live(mut p) ?=> hal_error
+        }
+    } else {
+        if let Some(mut p) = s.win {
+            wasapi.stop_live(mut p) ?=> win_error
         }
     }
     Ok(())
@@ -587,8 +636,10 @@ fn valid_name(s: String) -> bool {
 fn backend() -> Backend {
     if target.os == (Linux : target.Os) {
         PipeWire
-    } else {
+    } else if target.os == (Macos : target.Os) {
         CoreAudio
+    } else {
+        Wasapi
     }
 }
 
@@ -667,7 +718,7 @@ pub fn enumerate_devices(
                 )
             }
         }
-    } else {
+    } else if target.os == (Macos : target.Os) {
         let mode: coreaudio.DeviceMode = if direction == Output {
             Playback
         } else {
@@ -696,6 +747,23 @@ pub fn enumerate_devices(
         if !result.backend_available {
             let alternate = coreaudio.enumerate_live(ctx.audio, other, 0) ?=> hal_error
             result.backend_available = alternate.total_found != 0
+        }
+    } else {
+        for d in wasapi.endpoints(ctx.audio) ?=> win_error {
+            result.backend_available = true
+            if d.playback == (direction == Output) {
+                result.total_found += 1
+                add(
+                    mut result,
+                    direction,
+                    max_devices,
+                    d.id,
+                    d.name,
+                    d.is_default,
+                    d.channels,
+                    d.sample_rate,
+                )
+            }
         }
     }
     if result.backend_available {
