@@ -114,6 +114,22 @@ acceptance flag. Generation must increase even when epoch increases.
 A plan is `send` within one unit. Individual inputs and ready windows can
 also cross units. Transport and retirement belong outside the hot call.
 
+## Partitioned convolution and FOA
+
+`fft.create` (also named `fft.partitioned`) accepts a little-endian f32 mono
+impulse response and a power-of-two partition size from 1 through 256. It
+precomputes one zero-padded spectrum per partition. `fft.process_block` accepts
+any block up to that partition size and writes the same number of frames with
+no allocation. The state retains history across calls. `fft.direct` is the
+allocation-free time-domain oracle used by the differential law.
+
+`ambisonics` uses ACN channel order with SN3D normalization and interleaved
+`W, Y, Z, X` frames. `ambisonics.encode` maps azimuth and elevation in degrees
+to one FOA sample. `ambisonics.rotation` and `ambisonics.rotate` apply an
+orthogonal soundfield rotation, with W invariant. `ambisonics.encode_block` and
+`ambisonics.decode_block` process preallocated blocks with no allocation.
+Decoding supports stereo, quad and a binaural pair of virtual speakers.
+
 ## Verification
 
 Run from the repository root.

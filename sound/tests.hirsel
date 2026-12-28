@@ -416,3 +416,102 @@ fn law_rendering_depends_only_on_current_state() -> Result[(), sound.Error] {
     }
     Ok(())
 }
+
+@test
+fn law_partitioned_fft_matches_direct_across_blocks() -> Result[(), sound.Error] {
+    let mut input: List[f32] = list.with_capacity(37)
+    for i in 0u64 .. 37 {
+        let x: f32 = float.narrow(float.from_int((i * 13 + 7) % 29) / 17.0 - 0.8)
+        list.push(mut input, x)
+    }
+    let mut ir: List[f32] = list.with_capacity(19)
+    for i in 0u64 .. 19 {
+        let x: f32 = float.narrow(float.from_int((i * 5 + 3) % 11) / 23.0 - 0.2)
+        list.push(mut ir, x)
+    }
+    let input_bytes = pack_f32_le(input)
+    let ir_bytes = pack_f32_le(ir)
+    let mut expected = zero_bytes(37 * 4)
+    let mut actual = zero_bytes(37 * 4)
+    let _ = result.unwrap(fft.direct(input_bytes, ir_bytes, mut expected))
+    let mut plan = result.unwrap(fft.create(ir_bytes, 8))
+    let chunks = [3u64, 8u64, 2u64, 7u64, 1u64, 8u64, 8u64]
+    let mut at = 0u64
+    for chunk in chunks {
+        let source = list.slice(input_bytes, at * 4, (at + chunk) * 4)
+        let mut target = zero_bytes(chunk * 4)
+        let got = result.unwrap(fft.process_block(mut plan, source, mut target))
+        assert(got == chunk)
+        list.copy_from_slice(mut actual, at * 4, target)
+        at += chunk
+    }
+    for i in 0u64 .. 37 {
+        let a = float.widen(read_f32_le(actual, i))
+        let b = float.widen(read_f32_le(expected, i))
+        assert(float.lt(abs_f64(a - b), 1e-5))
+    }
+    Ok(())
+}
+
+@test
+fn law_partitioned_fft_process_is_zero_alloc() -> Result[(), sound.Error] {
+    let ir = pack_f32_le([0.75f32, -0.25, 0.125, 0.0625, -0.03125, 0.015625, 0.0, 0.5])
+    let mut plan = result.unwrap(fft.create(ir, 4))
+    let input = pack_f32_le([1.0f32, 0.5, -0.25, 0.125])
+    let mut output = zero_bytes(16)
+    let bound_res = bound bytes 0 {
+        fft.process_block(mut plan, input, mut output)
+    }
+    let _ = result.unwrap(bound_res)
+    Ok(())
+}
+
+@test
+fn law_foa_encoder_decoder_directional_peak() -> Result[(), sound.Error] {
+    let (w, y, z, x) = ambisonics.encode(90.0, 30.0)
+    assert(float.eq(w, 1.0))
+    assert(float.lt(abs_f64(float.widen(x)), 1e-6))
+    assert(float.lt(abs_f64(float.widen(y) - 0.8660254), 1e-5))
+    assert(float.lt(abs_f64(float.widen(z) - 0.5), 1e-5))
+    let (ow, oy, oz, ox) = ambisonics.encode(0.0, 30.0)
+    let target_gain = float.widen(w * w + y * y + z * z + x * x)
+    let off_axis_gain = float.widen(w * ow + y * oy + z * oz + x * ox)
+    assert(float.lt(off_axis_gain, target_gain))
+    let foa = pack_f32_le([w, y, z, x])
+    let mut stereo = zero_bytes(8)
+    let _ = result.unwrap(ambisonics.decode_block(foa, mut stereo, ambisonics.Stereo))
+    let left = float.widen(read_f32_le(stereo, 0))
+    let right = float.widen(read_f32_le(stereo, 1))
+    assert(float.lt(left, right))
+    let mut encoded = zero_bytes(16)
+    let mono = pack_f32_le([1.0f32])
+    let _ = result.unwrap(ambisonics.encode_block(mono, mut encoded, 90.0, 30.0, false))
+    let target_foa = pack_f32_le([1.0f32, 0.70710677, 0.0, 0.70710677])
+    let mut target_stereo = zero_bytes(8)
+    let _ = result.unwrap(ambisonics.decode_block(target_foa, mut target_stereo, ambisonics.Stereo))
+    assert(float.lt(
+        float.widen(read_f32_le(target_stereo, 0)),
+        float.widen(read_f32_le(target_stereo, 1)),
+    ))
+    assert(float.eq(read_f32_le(encoded, 0), w))
+    Ok(())
+}
+
+@test
+fn law_foa_rotation_is_orthogonal_and_inverse() -> Result[(), sound.Error] {
+    let m = ambisonics.rotation(37.0, -19.0, 23.0)
+    let inv = ambisonics.rotation(-37.0, 19.0, -23.0)
+    let v = (0.25f32, -0.4f32, 0.7f32, -0.2f32)
+    let rotated = ambisonics.rotate(m, v)
+    let round_trip = ambisonics.rotate(inv, rotated)
+    let (w, y, z, x) = v
+    let (rw, ry, rz, rx) = round_trip
+    assert(float.lt(abs_f64(float.widen(rw - w)), 1e-5))
+    assert(float.lt(abs_f64(float.widen(ry - y)), 1e-5))
+    assert(float.lt(abs_f64(float.widen(rz - z)), 1e-5))
+    assert(float.lt(abs_f64(float.widen(rx - x)), 1e-5))
+    let energy = float.widen(y * y + z * z + x * x)
+    let rotated_energy = float.widen(ry * ry + rz * rz + rx * rx)
+    assert(float.lt(abs_f64(energy - rotated_energy), 1e-5))
+    Ok(())
+}

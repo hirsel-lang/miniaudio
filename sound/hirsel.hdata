@@ -13,6 +13,8 @@ pkg_v1.Package(
         ("graph.hirsel", "sound"),
         ("producer.hirsel", "sound"),
         ("dsp.hirsel", "dsp"),
+        ("fft.hirsel", "fft"),
+        ("ambisonics.hirsel", "ambisonics"),
         ("kemar.hirsel", "kemar"),
     ],
     dependencies: [

@@ -1,0 +1,206 @@
+//! First-order Ambisonics in ACN channel order with SN3D normalization.
+//!
+//! The four interleaved channels are W, Y, Z, X. Angles are degrees, azimuth
+//! is measured from +X toward +Y, and elevation is measured above the XY plane.
+
+pub const FOA_CHANNELS: u64 = 4
+
+pub const STEREO_CHANNELS: u64 = 2
+
+pub const QUAD_CHANNELS: u64 = 4
+
+pub const BINAURAL_CHANNELS: u64 = 2
+
+pub type Layout = Stereo | Quad | Binaural
+
+pub type Error = OutputTooSmall | InvalidLayout
+
+fn radians(degrees: f32) -> f32 noalloc {
+    degrees * std.float.PI_F32 / 180.0
+}
+
+/// Encodes one unit point source as ACN-SN3D (W, Y, Z, X).
+pub fn encode(azimuth: f32, elevation: f32) -> (f32, f32, f32, f32) noalloc {
+    let az = radians(azimuth)
+    let el = radians(elevation)
+    let (sin_az, cos_az) = std.float.sin_cos_f32(az)
+    let (sin_el, cos_el) = std.float.sin_cos_f32(el)
+    let x = cos_el * cos_az
+    let y = cos_el * sin_az
+    let z = sin_el
+    (1.0f32, y, z, x)
+}
+
+fn rotation_matrix(yaw: f32, pitch: f32, roll: f32) -> Inline[f32, 9] noalloc {
+    // A unit quaternion makes the negative-angle form the exact inverse while
+    // retaining the expected yaw-only, pitch-only and roll-only axes. The
+    // three supplied angles are a rotation vector in radians.
+    let y = radians(yaw)
+    let p = radians(pitch)
+    let r = radians(roll)
+    let magnitude = float.sqrt(y * y + p * p + r * r)
+    if float.lt(magnitude, 1e-8) {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    }
+    let half = magnitude * 0.5
+    let (s, c) = std.float.sin_cos_f32(half)
+    let qx = r / magnitude * s
+    let qy = p / magnitude * s
+    let qz = y / magnitude * s
+    let xx = qx * qx
+    let yy = qy * qy
+    let zz = qz * qz
+    let xy = qx * qy
+    let xz = qx * qz
+    let yz = qy * qz
+    let wx = c * qx
+    let wy = c * qy
+    let wz = c * qz
+    [
+        1.0 - 2.0 * (yy + zz),
+        2.0 * (xy - wz),
+        2.0 * (xz + wy),
+        2.0 * (xy + wz),
+        1.0 - 2.0 * (xx + zz),
+        2.0 * (yz - wx),
+        2.0 * (xz - wy),
+        2.0 * (yz + wx),
+        1.0 - 2.0 * (xx + yy),
+    ]
+}
+
+/// Builds the XYZ soundfield rotation used by FOA channels. W is invariant.
+pub fn rotation(yaw: f32, pitch: f32, roll: f32) -> Inline[f32, 9] noalloc {
+    rotation_matrix(yaw, pitch, roll)
+}
+
+/// Rotates one ACN-SN3D FOA sample. The returned order is W, Y, Z, X.
+pub fn rotate(matrix: Inline[f32, 9], foa: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) noalloc {
+    let (w, y, z, x) = foa
+    let out_x = matrix[0] * x + matrix[1] * y + matrix[2] * z
+    let out_y = matrix[3] * x + matrix[4] * y + matrix[5] * z
+    let out_z = matrix[6] * x + matrix[7] * y + matrix[8] * z
+    (w, out_y, out_z, out_x)
+}
+
+fn gain(foa: (f32, f32, f32, f32), azimuth: f32, elevation: f32) -> f32 noalloc {
+    let (w, y, z, x) = foa
+    let (unit_w, unit_y, unit_z, unit_x) = encode(azimuth, elevation)
+    // SN3D FOA decode is the dot product against the unit directional vector.
+    0.5 * (w * unit_w + y * unit_y + z * unit_z + x * unit_x)
+}
+
+/// Encodes mono f32 frames into interleaved W,Y,Z,X frames without allocation.
+pub fn encode_block(
+    mono: Bytes,
+    mut foa: Bytes,
+    azimuth: f32,
+    elevation: f32,
+    add: bool,
+) -> Result[u64, Error] noalloc {
+    let n = list.len(mono) / 4
+    if list.len(foa) < n * 16 {
+        return Error(OutputTooSmall)
+    }
+    let (w, y, z, x) = encode(azimuth, elevation)
+    for i in 0u64 .. n {
+        let sample = float.from_bits32(list.word_le(mono, i * 4))
+        let at = i * 16
+        let values = [sample * w, sample * y, sample * z, sample * x]
+        for c in 0u64 .. 4 {
+            let old = if add {
+                float.from_bits32(list.word_le(foa, at + c * 4))
+            } else {
+                0.0f32
+            }
+            list.set_word_le(mut foa, at + c * 4, float.to_bits32(old + values[c]))
+        }
+    }
+    Ok(n)
+}
+
+/// Explicit FOA-prefixed spelling of `encode` for package-level callers.
+pub fn foa_encode(azimuth: f32, elevation: f32) -> (f32, f32, f32, f32) noalloc {
+    encode(azimuth, elevation)
+}
+
+/// Explicit FOA-prefixed spelling of `rotation`.
+pub fn foa_rotation(yaw: f32, pitch: f32, roll: f32) -> Inline[f32, 9] noalloc {
+    rotation(yaw, pitch, roll)
+}
+
+/// Explicit FOA-prefixed spelling of `rotate`.
+pub fn foa_rotate(
+    matrix: Inline[f32, 9],
+    foa: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) noalloc {
+    rotate(matrix, foa)
+}
+
+fn speaker_gain(foa: (f32, f32, f32, f32), azimuth: f32, elevation: f32) -> f32 noalloc {
+    gain(foa, azimuth, elevation)
+}
+
+/// Explicit FOA-prefixed spelling of `encode_block`.
+pub fn foa_encode_block(
+    mono: Bytes,
+    mut foa: Bytes,
+    azimuth: f32,
+    elevation: f32,
+    add: bool,
+) -> Result[u64, Error] noalloc {
+    encode_block(mono, mut foa, azimuth, elevation, add)
+}
+
+/// Decodes interleaved W,Y,Z,X frames to stereo, quad, or a virtual-speaker
+/// binaural pair. Binaural uses ±60 degree virtual speakers and no heap state.
+pub fn decode_block(foa: Bytes, mut out: Bytes, layout: Layout) -> Result[u64, Error] noalloc {
+    let n = list.len(foa) / 16
+    let channels = match layout {
+        Stereo => STEREO_CHANNELS,
+        Quad => QUAD_CHANNELS,
+        Binaural => BINAURAL_CHANNELS,
+    }
+    if list.len(out) < n * channels * 4 {
+        return Error(OutputTooSmall)
+    }
+    for i in 0u64 .. n {
+        let at = i * 16
+        let foa_sample = (
+            float.from_bits32(list.word_le(foa, at)),
+            float.from_bits32(list.word_le(foa, at + 4)),
+            float.from_bits32(list.word_le(foa, at + 8)),
+            float.from_bits32(list.word_le(foa, at + 12)),
+        )
+        let mut speakers: Inline[(f32, f32), 4] = [(0.0, 0.0); 4]
+        let count = match layout {
+            Stereo => {
+                speakers[0] = (speaker_gain(foa_sample, -45.0, 0.0), -45.0)
+                speakers[1] = (speaker_gain(foa_sample, 45.0, 0.0), 45.0)
+                2u64
+            }
+            Quad => {
+                speakers[0] = (speaker_gain(foa_sample, -45.0, 0.0), -45.0)
+                speakers[1] = (speaker_gain(foa_sample, 45.0, 0.0), 45.0)
+                speakers[2] = (speaker_gain(foa_sample, 135.0, 0.0), 135.0)
+                speakers[3] = (speaker_gain(foa_sample, -135.0, 0.0), -135.0)
+                4u64
+            }
+            Binaural => {
+                speakers[0] = (speaker_gain(foa_sample, -60.0, 0.0), -60.0)
+                speakers[1] = (speaker_gain(foa_sample, 60.0, 0.0), 60.0)
+                2u64
+            }
+        }
+        let to = i * channels * 4
+        for c in 0u64 .. count {
+            list.set_word_le(mut out, to + c * 4, float.to_bits32(speakers[c].0))
+        }
+    }
+    Ok(n)
+}
+
+/// Explicit FOA-prefixed spelling of `decode_block`.
+pub fn foa_decode_block(foa: Bytes, mut out: Bytes, layout: Layout) -> Result[u64, Error] noalloc {
+    decode_block(foa, mut out, layout)
+}

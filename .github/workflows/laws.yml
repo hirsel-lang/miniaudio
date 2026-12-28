@@ -46,6 +46,10 @@ jobs:
         hirsel.ai/miniaudio@1/tests/law_starved_and_flooded_frames_are_counted
         hirsel.ai/sound@1/tests/law_atomic_refusal_and_stream_windows
         hirsel.ai/sound@1/tests/law_doppler_uses_radial_velocity
+        hirsel.ai/sound@1/tests/law_partitioned_fft_matches_direct_across_blocks
+        hirsel.ai/sound@1/tests/law_partitioned_fft_process_is_zero_alloc
+        hirsel.ai/sound@1/tests/law_foa_encoder_decoder_directional_peak
+        hirsel.ai/sound@1/tests/law_foa_rotation_is_orthogonal_and_inverse
         hirsel.ai/sound@1/tests/law_hrtf_impulse_equals_kemar_ir
         hirsel.ai/sound@1/tests/law_mix_add_hrtf_zero_alloc
         hirsel.ai/sound@1/tests/law_occlusion_thicker_never_raises_cutoff
