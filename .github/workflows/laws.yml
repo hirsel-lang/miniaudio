@@ -20,8 +20,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-688238b0
-      seed-sha256: a4923efb721d9ef6a569c99ac7fba2e10152994e987bd0373b5c72e8a4523c5e
+      seed: bootstrap-ba8f7854
+      seed-sha256: aa1277b933d418d4d3a3e29e94cbe07bc89ad52e72c4f48778049714205d484b
       allow: '{".":"Clock,Foreign,Net"}'
       paths: |-
         .
@@ -91,8 +91,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-688238b0
-          sha256: a4923efb721d9ef6a569c99ac7fba2e10152994e987bd0373b5c72e8a4523c5e
+          seed: bootstrap-ba8f7854
+          sha256: aa1277b933d418d4d3a3e29e94cbe07bc89ad52e72c4f48778049714205d484b
       - name: Install PipeWire
         run: |
           sudo apt-get update
@@ -110,8 +110,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-688238b0
-          sha256: 092b7049e93715e83b4b8f81849da30c58d088b81d4d105b57af1856b2661eb3
+          seed: bootstrap-ba8f7854
+          sha256: 13baa262f3e148cbd36fe8e7557ecbef960a7db8c16c78ffa3288df53385bf80
       - id: store
         uses: hirsel-lang/.github/.github/actions/hirsel-package-store@2539bbe784d09a2adb3938eebacefaf711d8a0f7
       - name: Check HAL enumeration and timed null PCM on Darwin
