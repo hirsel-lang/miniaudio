@@ -66,8 +66,9 @@ fn power(pcm: Bytes, table: List[f64], from: u64, tone: u64) -> f64 {
 
 // Finds every frame of the tones, in order. The cable driver adds silence of its own between two
 // frames, mostly about 11 ms, whoever plays into it. It also plays a rest of the stream before
-// when the next one starts, so the tones begin after the last long silence.
-fn has_tones(pcm: Bytes, frames: u64, table: List[f64]) -> Result[(), String] {
+// when the next one starts, so the tones begin after the last long silence. The result says what
+// the cable added.
+fn has_tones(pcm: Bytes, frames: u64, table: List[f64]) -> Result[String, String] {
     let mut end = frames
     while end > 0 && quiet(sample(pcm, end - 1)) {
         end -= 1
@@ -97,7 +98,13 @@ fn has_tones(pcm: Bytes, frames: u64, table: List[f64]) -> Result[(), String] {
     if at != end || added > 1920 {
         return Error("heard \(start) to \(end), the tones end at \(at), \(added) added")
     }
-    Ok(())
+    let mut rest = 0u64
+    for i in 0u64 .. start {
+        if !quiet(sample(pcm, i)) {
+            rest += 1
+        }
+    }
+    Ok("heard \(start) to \(end), \(added) added, \(rest) of an old sound")
 }
 
 fn cable(list: miniaudio.DeviceList) -> Result[String, String] {
@@ -177,7 +184,7 @@ fn pair(ctx: miniaudio.Context) -> Result[Pair, String] waits {
 
 // Plays the signal into the cable and hears it at the other end, on two streams in a row. The
 // second pair of streams is released while it runs.
-fn through(ctx: miniaudio.Context, c: Clock) -> Result[(), String] waits {
+fn through(ctx: miniaudio.Context, c: Clock, out: Stdout) -> Result[(), String] waits {
     let table = sine()
     let pcm = signal(table)
     let mut p = pair(ctx)?
@@ -190,7 +197,8 @@ fn through(ctx: miniaudio.Context, c: Clock) -> Result[(), String] waits {
         std.clock.sleep_ns(c, 1_500_000_000)
         let mut heard = list.filled(144000 * 4, 0u8)
         let frames = miniaudio.pull_capture(mut p.inp, mut heard) ?=> text
-        has_tones(heard, frames, table)?
+        let said = has_tones(heard, frames, table)?
+        let _ = stdout.write_line(out, said)
         let played = miniaudio.device_stats(mut p.out) ?=> text
         if played.callback_frames_total - played.playback_underruns
             != LEAD_FRAMES + TONE_FRAMES * 4 {
@@ -303,7 +311,7 @@ fn run(
     } else if command == "refused" {
         refused(ctx)
     } else if command == "cable" {
-        through(ctx, c)?
+        through(ctx, c, out)?
         output_task(ctx, c, tasks)
     } else if command == "unplug" {
         unplug(ctx, c, out)
