@@ -8,6 +8,8 @@ const LEVELS: Inline[f64, 4] = [0.5, 0.4, 0.3, 0.2]
 
 const TONE_FRAMES: u64 = 9600
 
+const LEAD_FRAMES: u64 = 4800
+
 const COS_96: f64 = 0.997858923238603506
 
 const SIN_96: f64 = 0.065403129230143069
@@ -21,13 +23,19 @@ fn sine() -> List[f64] {
     table
 }
 
+fn wave(table: List[f64], i: u64) -> f64 {
+    let k = i / TONE_FRAMES
+    LEVELS[k] * table[i * TONES[k] % 96]
+}
+
+// The tones after 100 ms of silence.
 fn signal(table: List[f64]) -> Bytes {
-    let mut pcm = list.filled(TONE_FRAMES * 4 * 8, 0u8)
+    let mut pcm = list.filled((LEAD_FRAMES + TONE_FRAMES * 4) * 8, 0u8)
     for i in 0u64 .. TONE_FRAMES * 4 {
-        let k = i / TONE_FRAMES
-        let v: f32 = float.narrow(LEVELS[k] * table[i * TONES[k] % 96])
-        list.set_word_le(mut pcm, i * 8, float.to_bits32(v))
-        list.set_word_le(mut pcm, i * 8 + 4, float.to_bits32(v))
+        let v: f32 = float.narrow(wave(table, i))
+        let at = (LEAD_FRAMES + i) * 8
+        list.set_word_le(mut pcm, at, float.to_bits32(v))
+        list.set_word_le(mut pcm, at + 4, float.to_bits32(v))
     }
     pcm
 }
@@ -36,85 +44,58 @@ fn sample(pcm: Bytes, i: u64) -> f64 {
     float.widen(float.from_bits32(list.word_le(pcm, i * 4)))
 }
 
-// Silence that the cable puts into the signal: `count` frames before frame `at`.
-type Gap {
-    at: u64,
-    count: u64,
+fn quiet(v: f64) -> bool {
+    float.lt(v * v, 0.00000001)
 }
 
-// The squared amplitude of one tone in 100 ms from `from`, without the gap.
-fn power(pcm: Bytes, table: List[f64], gap: Gap, from: u64, tone: u64) -> f64 {
+fn same(a: f64, b: f64) -> bool {
+    float.lt((a - b) * (a - b), 0.0001)
+}
+
+// The squared amplitude of one tone in 100 ms from `from`.
+fn power(pcm: Bytes, table: List[f64], from: u64, tone: u64) -> f64 {
     let mut x: f64 = 0.0
     let mut y: f64 = 0.0
     for i in 0u64 .. 4800 {
-        let at = from + i
-        let v = sample(
-            pcm,
-            if at < gap.at {
-                at
-            } else {
-                at + gap.count
-            },
-        )
+        let v = sample(pcm, from + i)
         x = x + v * table[i * tone % 96]
         y = y + v * table[(i * tone + 24) % 96]
     }
     (x * x + y * y) / 2400.0 / 2400.0
 }
 
-// The cable driver sometimes plays about 11 ms of silence once, between two frames of the
-// signal. The signal may be longer by one such gap, but none of its frames may be missing.
-fn find_gap(pcm: Bytes, start: u64, frames: u64) -> Result[Gap, String] {
+// Finds every frame of the tones, in order. The cable driver adds silence of its own between two
+// frames, mostly about 11 ms, whoever plays into it. It also plays a rest of the stream before
+// when the next one starts, so the tones begin after the last long silence.
+fn has_tones(pcm: Bytes, frames: u64, table: List[f64]) -> Result[(), String] {
     let mut end = frames
-    while end > start && float.lt(sample(pcm, end - 1) * sample(pcm, end - 1), 0.00000001) {
+    while end > 0 && quiet(sample(pcm, end - 1)) {
         end -= 1
     }
-    // The first frame of the signal is zero, so `start` is its second one.
-    let length = end - start + 1
-    if length < TONE_FRAMES * 4 || length > TONE_FRAMES * 4 + 960 {
-        return Error("signal of \(length) frames")
-    }
-    let count = length - TONE_FRAMES * 4
-    let mut quiet = 0u64
-    let mut longest = Gap(at: start, count: 0)
-    for at in start .. end {
-        quiet = if float.lt(sample(pcm, at) * sample(pcm, at), 0.00000001) {
-            quiet + 1
-        } else {
-            0
-        }
-        if quiet > longest.count {
-            longest = Gap(at: at + 1 - quiet, count: quiet)
+    let mut start = end
+    let mut at = end
+    while at > 0 && start - at < LEAD_FRAMES / 2 {
+        at -= 1
+        if !quiet(sample(pcm, at)) {
+            start = at
         }
     }
-    // A tone has one quiet frame at a time.
-    if longest.count < count || longest.count > count + 1 {
-        return Error("silence of \(longest.count) frames in \(count) more frames")
-    }
-    Ok(Gap(at: longest.at, count: count))
-}
-
-fn has_tones(pcm: Bytes, frames: u64, table: List[f64]) -> Result[(), String] {
-    let mut start = 0u64
-    while start < frames && float.lt(sample(pcm, start) * sample(pcm, start), 0.0004) {
-        start += 1
-    }
-    let gap = find_gap(pcm, start, frames)?
-    for k in 0u64 .. 4 {
-        for j in 0u64 .. 4 {
-            let got = power(pcm, table, gap, start + k * TONE_FRAMES + 2400, TONES[j])
-            let level = if j == k {
-                LEVELS[k]
-            } else {
-                0.0
-            }
-            // Two percent of the level, or a leak below 0.01.
-            let low = level * level * 0.96
-            let high = level * level * 1.04 + 0.0001
-            if float.lt(got, low) || float.lt(high, got) {
-                return Error("tone \(k) has power \(got) at tone \(j)")
-            }
+    at = start
+    let mut added = 0u64
+    // The first frame of the tones is zero.
+    for i in 1u64 .. TONE_FRAMES * 4 {
+        let want = wave(table, i)
+        while at < end && quiet(sample(pcm, at)) && !same(sample(pcm, at), want) {
+            at += 1
+            added += 1
         }
+        if at == end || !same(sample(pcm, at), want) {
+            return Error("lost frame \(i) at \(at), heard \(start) to \(end), \(added) added")
+        }
+        at += 1
+    }
+    if at != end || added > 1920 {
+        return Error("heard \(start) to \(end), the tones end at \(at), \(added) added")
     }
     Ok(())
 }
@@ -201,7 +182,7 @@ fn through(ctx: miniaudio.Context, c: Clock) -> Result[(), String] waits {
     let pcm = signal(table)
     let mut p = pair(ctx)?
     for _ in 0u64 .. 2 {
-        if miniaudio.push_playback(mut p.out, pcm) ?=> text != TONE_FRAMES * 4 {
+        if miniaudio.push_playback(mut p.out, pcm) ?=> text != LEAD_FRAMES + TONE_FRAMES * 4 {
             return Error("short push")
         }
         miniaudio.start_device(mut p.inp) ?=> text
@@ -211,7 +192,8 @@ fn through(ctx: miniaudio.Context, c: Clock) -> Result[(), String] waits {
         let frames = miniaudio.pull_capture(mut p.inp, mut heard) ?=> text
         has_tones(heard, frames, table)?
         let played = miniaudio.device_stats(mut p.out) ?=> text
-        if played.callback_frames_total - played.playback_underruns != TONE_FRAMES * 4 {
+        if played.callback_frames_total - played.playback_underruns
+            != LEAD_FRAMES + TONE_FRAMES * 4 {
             return Error(
                 "played \(played.callback_frames_total) with \(played.playback_underruns) missing",
             )
@@ -272,12 +254,11 @@ fn output_task(ctx: miniaudio.Context, c: Clock, tasks: Tasks) -> Result[(), Str
     if frames < 24000 {
         return Error("heard \(frames) frames")
     }
-    // A gap of the cable can touch only one of two windows that are 100 ms apart.
-    let none = Gap(at: frames, count: 0)
-    let got = float.max(
-        power(heard, table, none, frames - 4800, 1),
-        power(heard, table, none, frames - 14400, 1),
-    )
+    // Silence that the cable adds spoils the window that it falls into.
+    let mut got: f64 = 0.0
+    for i in 1u64 .. 5 {
+        got = float.max(got, power(heard, table, frames - i * 4800, 1))
+    }
     if float.lt(got, 0.24) || float.lt(0.26, got) {
         return Error("the tone has power \(got)")
     }
