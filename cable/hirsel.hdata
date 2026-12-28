@@ -1,0 +1,32 @@
+pkg_v1.Package(
+    name: "local/cable",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "miniaudio",
+            Path(
+                package: "hirsel.ai/miniaudio",
+                major: 1,
+                path: "..",
+                authority: [Clock, Foreign],
+            ),
+        ),
+        ("sound", Path(package: "hirsel.ai/sound", major: 1, path: "../sound", authority: [])),
+        (
+            "sound_output",
+            Path(
+                package: "hirsel.ai/sound_output",
+                major: 1,
+                path: "../sound_output",
+                authority: [Clock, Foreign, Net, Tasks],
+            ),
+        ),
+    ],
+    program: Some(Program(
+        grants: Some([Args, Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"), Stdout, Tasks]),
+    )),
+)

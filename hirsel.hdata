@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["pipewire", "coreaudio", "sound", "synthmark", "sound_output", "discovery"],
+    members: ["pipewire", "coreaudio", "sound", "synthmark", "sound_output", "discovery", "cable"],
     root_package: Some(Package(
         name: "hirsel.ai/miniaudio",
         version: "1.2.1",

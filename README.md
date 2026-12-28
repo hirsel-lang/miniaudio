@@ -9,7 +9,8 @@ See the [prepared graph example](sound/README.md#prepared-stereo-graphs), [nativ
 ## Device I/O
 
 The root package uses the Hirsel **System** provider on x86-64 Linux
-(PipeWire 0.3.65+) and Apple Silicon macOS (CoreAudio and CoreFoundation).
+(PipeWire 0.3.65+), Apple Silicon macOS (CoreAudio and CoreFoundation) and
+x86-64 Windows 10 or later (WASAPI shared mode).
 It contains no native archive. Use a toolchain with System foreign linking.
 The [PipeWire](pipewire/README.md) and [HAL](coreaudio/README.md) workspace
 members also expose the live services independently, each with its own
@@ -18,14 +19,14 @@ native registration.
 
 Use dependency authority `[Clock, Foreign]` and grant `Clock` and
 `Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio`. Call
-`miniaudio.discover(audio, clock)?` on either host. Remove the old Net,
+`miniaudio.discover(audio, clock)?` on every host. Remove the old Net,
 root and socket arguments and the Unix socket grants. Linux needs a toolchain
 with `pipewire-0.3.registry.enumerate` and a PipeWire client installation
 including its configuration and modules. Discovery and streaming use the
 same libpipewire runtime directory and remote settings (`PIPEWIRE_RUNTIME_DIR`,
 `XDG_RUNTIME_DIR` and `PIPEWIRE_REMOTE`).
 
-An unavailable daemon gives an empty context with a working null backend.
+An unavailable daemon, or a Windows PC without an audio device, gives an empty context with a working null backend.
 Check `backend_availability` for `host_available` and `active_backend`.
 Access errors, malformed snapshots and backend failures propagate as errors.
 For explicit null I/O, skip discovery entirely with
@@ -44,23 +45,25 @@ miniaudio.close_device(take out)
 
 Discovery takes a bounded snapshot. `backend_availability`,
 `list_playback_devices` and `list_capture_devices` use that snapshot on
-Linux and query HAL on macOS. Lists contain at most 64 selectable endpoints.
+Linux and query the system on macOS and Windows. Lists contain at most 64 selectable endpoints.
 To select a named endpoint, pass `Id(string.from(info.id))` after the mode
 in `open_device_on`. A missing or wrong-direction ID gives `Unknown(-6)`
-at start. A named stream never falls back to the default.
+at start. A named stream never falls back to the default. On Windows the
+default endpoint is the one for games and system sounds, and `Unknown(-7)`
+at start means that the Windows privacy settings refuse the microphone.
 
 Live playback uses two channels and capture uses one. Use separate devices
 for independent routes, or `Duplex` with two playback channels and the
 default mono input. Only starting a device with input enables capture.
-A ring holds 64 through 480,000 frames on Linux or 65,536 on macOS. Playback
+A ring holds 64 through 480,000 frames on Linux and Windows or 65,536 on macOS. Playback
 can be primed while stopped. Push and pull return frames. Excess input is
 dropped at the tail, playback underruns produce silence, and only the
 returned capture prefix is valid.
 
 Keep a device on one owner task. `device_state(mut dev)`, transfers and
 `device_stats_into(mut dev, mut scratch)` service the PipeWire event queue.
-Use `refresh_device(mut dev)` on HAL route notifications to check for
-removal or changed settings. The 40-byte stats buffer holds little-endian
+On macOS and Windows, use `refresh_device(mut dev)` to check for removal,
+changed settings or a new default device. The 40-byte stats buffer holds little-endian
 u64 playback overruns, playback underruns, capture overruns, capture
 underruns and callback frames. Duplex uses the playback clock. A lost
 registration refuses transfers. Call `reopen_device(mut dev, fresh_ctx)`
@@ -94,6 +97,14 @@ registrations. It never requests input. On Linux, `scripts/test-unplug.sh`
 starts a dedicated graph with only test endpoints, verifies both links,
 then removes the selected sink and source. Run it only on a host with
 a dedicated writable `/run/pipewire` and no existing server there.
+
+`cable` checks a Windows PC. Build it with
+`hirsel build cable --target x86_64-pc-windows-msvc -o cable.exe`. `cable.exe none`
+needs a PC without an audio device, and `cable.exe refused` one that refuses
+the microphone. `cable.exe cable` plays tones into a virtual cable whose
+endpoints have "CABLE" in their names, records them at the other end and
+compares their order, frequency and level. `cable.exe unplug` prints
+`running` and waits up to 30 seconds for both endpoints to go away.
 
 ## HRTF data
 

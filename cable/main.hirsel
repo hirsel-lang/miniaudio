@@ -1,0 +1,307 @@
+//! Drives `miniaudio` against the audio devices of a Windows PC. `cable` needs a virtual cable,
+//! whose input endpoint feeds its output endpoint.
+
+// Four tones of 200 ms, in this order. The period of 500 Hz is 96 samples.
+const TONES: Inline[u64, 4] = [1, 2, 4, 6]
+
+const LEVELS: Inline[f64, 4] = [0.5, 0.4, 0.3, 0.2]
+
+const TONE_FRAMES: u64 = 9600
+
+const COS_96: f64 = 0.997858923238603506
+
+const SIN_96: f64 = 0.065403129230143069
+
+fn sine() -> List[f64] {
+    let mut table: List[f64] = [0.0, SIN_96]
+    for i in 2u64 .. 96 {
+        let next = 2.0 * COS_96 * table[i - 1] - table[i - 2]
+        list.push(mut table, next)
+    }
+    table
+}
+
+fn signal(table: List[f64]) -> Bytes {
+    let mut pcm = list.filled(TONE_FRAMES * 4 * 8, 0u8)
+    for i in 0u64 .. TONE_FRAMES * 4 {
+        let k = i / TONE_FRAMES
+        let v: f32 = float.narrow(LEVELS[k] * table[i * TONES[k] % 96])
+        list.set_word_le(mut pcm, i * 8, float.to_bits32(v))
+        list.set_word_le(mut pcm, i * 8 + 4, float.to_bits32(v))
+    }
+    pcm
+}
+
+fn sample(pcm: Bytes, i: u64) -> f64 {
+    float.widen(float.from_bits32(list.word_le(pcm, i * 4)))
+}
+
+// The squared amplitude of one tone in 100 ms from `from`.
+fn power(pcm: Bytes, table: List[f64], from: u64, tone: u64) -> f64 {
+    let mut x: f64 = 0.0
+    let mut y: f64 = 0.0
+    for i in 0u64 .. 4800 {
+        let v = sample(pcm, from + i)
+        x = x + v * table[i * tone % 96]
+        y = y + v * table[(i * tone + 24) % 96]
+    }
+    (x * x + y * y) / 2400.0 / 2400.0
+}
+
+fn has_tones(pcm: Bytes, frames: u64, table: List[f64]) -> Result[(), String] {
+    let mut start = 0u64
+    while start < frames && float.lt(sample(pcm, start) * sample(pcm, start), 0.0004) {
+        start += 1
+    }
+    if frames - start < TONE_FRAMES * 4 {
+        return Error("signal of \(frames - start) frames")
+    }
+    for k in 0u64 .. 4 {
+        for j in 0u64 .. 4 {
+            let got = power(pcm, table, start + k * TONE_FRAMES + 2400, TONES[j])
+            let level = if j == k {
+                LEVELS[k]
+            } else {
+                0.0
+            }
+            // Two percent of the level, or a leak below 0.01.
+            let low = level * level * 0.96
+            let high = level * level * 1.04 + 0.0001
+            if float.lt(got, low) || float.lt(high, got) {
+                return Error("tone \(k) has power \(got) at tone \(j)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cable(list: miniaudio.DeviceList) -> Result[String, String] {
+    for d in list.devices {
+        if string.contains(d.name, "CABLE") {
+            return Ok(string.from(d.id))
+        }
+    }
+    Error("no cable")
+}
+
+fn text(take e: miniaudio.Error) -> String {
+    match e {
+        BadArg => "BadArg",
+        AllocFail => "AllocFail",
+        BackendError => "BackendError",
+        InvalidState => "InvalidState",
+        OutOfRange => "OutOfRange",
+        Unknown(code) => "Unknown(\(code))",
+    }
+}
+
+fn expect(take got: Result[(), miniaudio.Error], code: i32) -> Result[(), String] {
+    match got {
+        Ok(()) => Error("opened, expected \(code)"),
+        Error(take e) => {
+            if e != Unknown(code) {
+                return Error("\(text(e)), expected Unknown(\(code))")
+            }
+            Ok(())
+        },
+    }
+}
+
+// A PC without an audio device: no endpoints, and an ordinary error for a real device.
+fn none(ctx: miniaudio.Context) -> Result[(), String] waits {
+    let host = miniaudio.backend_availability(ctx) ?=> text
+    if host.host_available || host.host_backend != Wasapi || host.active_backend != Null {
+        return Error("an audio device")
+    }
+    let mut out = miniaudio.open_device(ctx, Playback, 2, 4096, false) ?=> text
+    expect(miniaudio.start_device(mut out), -6)?
+    let mut inp = miniaudio.open_device(ctx, Capture, 1, 4096, false) ?=> text
+    expect(miniaudio.start_device(mut inp), -6)
+}
+
+// Windows refuses the microphone to this program. Playback is not affected.
+fn refused(ctx: miniaudio.Context) -> Result[(), String] waits {
+    let mut out = miniaudio.open_device(ctx, Playback, 2, 4096, false) ?=> text
+    miniaudio.start_device(mut out) ?=> text
+    let mut inp = miniaudio.open_device(ctx, Capture, 1, 4096, false) ?=> text
+    expect(miniaudio.start_device(mut inp), -7)
+}
+
+type Pair {
+    out: miniaudio.Device,
+    inp: miniaudio.Device,
+}
+
+fn pair(ctx: miniaudio.Context) -> Result[Pair, String] waits {
+    let host = miniaudio.backend_availability(ctx) ?=> text
+    if !host.host_available || host.active_backend != Wasapi {
+        return Error("no audio device")
+    }
+    let to = cable(miniaudio.list_playback_devices(ctx, 64) ?=> text)?
+    let from = cable(miniaudio.list_capture_devices(ctx, 64) ?=> text)?
+    let mut wrong = miniaudio.open_device_on(ctx, Capture, Id(string.from(to)), 1, 4096, false)
+        ?=> text
+    if result.is_ok(miniaudio.start_device(mut wrong)) {
+        return Error("recorded from a playback endpoint")
+    }
+    Ok(Pair(
+        out: miniaudio.open_device_on(ctx, Playback, Id(take to), 2, 48000, false) ?=> text,
+        inp: miniaudio.open_device_on(ctx, Capture, Id(take from), 1, 144000, false) ?=> text,
+    ))
+}
+
+// Plays the signal into the cable and hears it at the other end, on two streams in a row. The
+// second pair of streams is released while it runs.
+fn through(ctx: miniaudio.Context, c: Clock) -> Result[(), String] waits {
+    let table = sine()
+    let pcm = signal(table)
+    let mut p = pair(ctx)?
+    for _ in 0u64 .. 2 {
+        if miniaudio.push_playback(mut p.out, pcm) ?=> text != TONE_FRAMES * 4 {
+            return Error("short push")
+        }
+        miniaudio.start_device(mut p.inp) ?=> text
+        miniaudio.start_device(mut p.out) ?=> text
+        std.clock.sleep_ns(c, 1_500_000_000)
+        let mut heard = list.filled(144000 * 4, 0u8)
+        let frames = miniaudio.pull_capture(mut p.inp, mut heard) ?=> text
+        has_tones(heard, frames, table)?
+        let played = miniaudio.device_stats(mut p.out) ?=> text
+        if played.callback_frames_total - played.playback_underruns != TONE_FRAMES * 4 {
+            return Error(
+                "played \(played.callback_frames_total) with \(played.playback_underruns) missing",
+            )
+        }
+        if miniaudio.refresh_device(mut p.out) != Running {
+            return Error("lost a present device")
+        }
+        miniaudio.stop_device(mut p.inp) ?=> text
+        miniaudio.stop_device(mut p.out) ?=> text
+    }
+    miniaudio.start_device(mut p.inp) ?=> text
+    miniaudio.start_device(mut p.out) ?=> text
+    Ok(())
+}
+
+// The playback task of `sound_output` holds one looped tone on the cable for a second.
+fn output_task(ctx: miniaudio.Context, c: Clock, tasks: Tasks) -> Result[(), String] waits {
+    let table = sine()
+    let mut tone: Bytes = list.new()
+    for i in 0u64 .. 96 {
+        std.codec.put_f32(mut tone, float.narrow(0.5 * table[i]))
+    }
+    let input = sound.Input(
+        format: sound.Format(rate: 48000, channels: 1),
+        spatial: false,
+        source: Clip(pcm: take tone, looping: true),
+    )
+    let plan = sound.prepare(
+        sound.Publication(epoch: 1, generation: 1, first: 0),
+        sound.create_mixer(1) ?=> |_| "mixer",
+        [take input],
+        16,
+        0,
+    )
+        ?=> |_| "plan"
+    let start = sound.DeviceClock(
+        epoch: 1,
+        route: 1,
+        rate: 48000,
+        period: 256,
+        frames: 0,
+        underruns: 0,
+        observed_ns: 0,
+    )
+    let mut producer = sound.producer(take plan, start, sound.policy(8192)) ?=> |_| "producer"
+    sound.enqueue(mut producer, sound.Event(epoch: 1, frame: 0, slot: 0, action: Start))
+        ?=> |_| "event"
+    let to = cable(miniaudio.list_playback_devices(ctx, 64) ?=> text)?
+    let from = cable(miniaudio.list_capture_devices(ctx, 64) ?=> text)?
+    let mut inp = miniaudio.open_device_on(ctx, Capture, Id(take from), 1, 144000, false) ?=> text
+    let out = sound_output.open_output(ctx, Id(take to), false, take producer, []) ?=> text
+    miniaudio.start_device(mut inp) ?=> text
+    let player = sound_output.launch(tasks, take out) ?=> text
+    std.clock.sleep_ns(c, 1_000_000_000)
+    let mut heard = list.filled(144000 * 4, 0u8)
+    let frames = miniaudio.pull_capture(mut inp, mut heard) ?=> text
+    let _ = sound_output.shutdown(take player) ?=> text
+    if frames < 9600 {
+        return Error("heard \(frames) frames")
+    }
+    let got = power(heard, table, frames - 4800, 1)
+    if float.lt(got, 0.24) || float.lt(0.26, got) {
+        return Error("the tone has power \(got)")
+    }
+    Ok(())
+}
+
+// Streams until both devices are gone, for at most 30 s.
+fn unplug(ctx: miniaudio.Context, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let mut p = pair(ctx)?
+    miniaudio.start_device(mut p.inp) ?=> text
+    miniaudio.start_device(mut p.out) ?=> text
+    let _ = stdout.write_line(out, "running")
+    let mut polls = 0u64
+    while miniaudio.device_state(mut p.out) != Lost || miniaudio.device_state(mut p.inp) != Lost {
+        if polls == 3000 {
+            return Error("still running")
+        }
+        polls += 1
+        std.clock.sleep_ns(c, 10_000_000)
+    }
+    let mut pcm = list.filled(800, 0u8)
+    let pushed = miniaudio.push_playback(mut p.out, pcm)
+    let pulled = miniaudio.pull_capture(mut p.inp, mut pcm)
+    if pushed != Error(InvalidState) || pulled != Error(InvalidState) {
+        return Error("a lost device moved samples")
+    }
+    if result.is_ok(miniaudio.reopen_device(mut p.out, ctx)) {
+        return Error("reopened a device that is gone")
+    }
+    Ok(())
+}
+
+fn run(
+    ctx: miniaudio.Context,
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    command: String,
+) -> Result[(), String] waits {
+    if command == "none" {
+        none(ctx)
+    } else if command == "refused" {
+        refused(ctx)
+    } else if command == "cable" {
+        through(ctx, c)?
+        output_task(ctx, c, tasks)
+    } else if command == "unplug" {
+        unplug(ctx, c, out)
+    } else {
+        Error("no command \(command)")
+    }
+}
+
+pub fn main(
+    audio: Foreign[miniaudio.Audio],
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let command = match args.get(argv, 0) {
+        Some(word) => clone(word),
+        None => "",
+    }
+    let ctx = miniaudio.discover(audio, c) ?=> |_| Exit(status: 2)
+    match run(ctx, c, tasks, out, command) {
+        Ok(()) => {
+            let _ = stdout.write_line(out, "\(command) ok")
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stdout.write_line(out, "\(command): \(why)")
+            Error(Exit(status: 1))
+        },
+    }
+}

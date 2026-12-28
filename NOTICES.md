@@ -17,6 +17,7 @@ No third-party audio library source code is vendored in this repository. The too
 
 - **Linux (`x86_64-unknown-linux-gnu`):** The PipeWire service uses `libpipewire-0.3` (PipeWire is distributed under the MIT License).
 - **macOS (`aarch64-apple-darwin`):** The HAL service uses the system `CoreAudio` and `CoreFoundation` frameworks.
+- **Windows (`x86_64-pc-windows-msvc`):** The WASAPI service uses the system libraries `ole32.dll` and `avrt.dll`.
 
 ## SynthMark
 
