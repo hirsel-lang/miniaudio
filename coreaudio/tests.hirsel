@@ -194,7 +194,7 @@ fn read(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] waits {
     properties(p, 48000, true)
 }
 
-fn operate(mut b: Bus, take op: coreaudio.Control) -> Result[u64, coreaudio.Error] waits {
+fn operate(mut b: Bus, take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
     match take op {
         CreateIOProcID(object, take io) => {
             assert(option.is_none(b.callback))
@@ -240,7 +240,7 @@ fn start(mut dev: coreaudio.Device, mut b: Bus, hz: u64) -> Result[(), coreaudio
         scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] waits {
             properties(p, hz, true)
         },
-        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] waits {
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
             operate(mut b, take op)
         },
     )
@@ -249,7 +249,7 @@ fn start(mut dev: coreaudio.Device, mut b: Bus, hz: u64) -> Result[(), coreaudio
 fn stop(mut dev: coreaudio.Device, mut b: Bus) -> Result[(), coreaudio.Error] waits {
     coreaudio.stop_device(
         mut dev,
-        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] waits {
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
             operate(mut b, take op)
         },
     )
@@ -258,7 +258,7 @@ fn stop(mut dev: coreaudio.Device, mut b: Bus) -> Result[(), coreaudio.Error] wa
 fn close(take dev: coreaudio.Device, mut b: Bus) waits {
     let done = coreaudio.close_device(
         take dev,
-        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] waits {
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
             operate(mut b, take op)
         },
     )
@@ -616,7 +616,7 @@ fn hal_loopback() -> Result[(), coreaudio.Error] waits {
             }
             Ok(take raw)
         },
-        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] waits {
+        scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
             operate(mut b, take op)
         },
     )
