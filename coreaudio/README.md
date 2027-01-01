@@ -47,7 +47,7 @@ smoke is separate.
 ## Owner sequence
 
 Serialize each direction on its own owner. Property reads, setup and teardown
-use `waits`. See [the executable example](owner_tests.hirsel) for the typed
+may wait. See [the executable example](owner_tests.hirsel) for the typed
 callbacks and [the owner API](owner.hirsel) for full signatures.
 
 1. Enumerate with `list_playback_devices(64, read)` or `list_capture_devices(64, read)`.

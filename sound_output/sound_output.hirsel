@@ -11,7 +11,7 @@ pub opaque type Output: send {
 }
 
 pub type Finished: send {
-    device: miniaudio.Device,
+    consumed: Bytes,
     producer: sound.Producer,
     stats: miniaudio.DeviceStats,
 }
@@ -22,7 +22,7 @@ pub fn open_output(
     use_null: bool,
     take producer: sound.Producer,
     take windows: List[sound.Ready],
-) -> Result[Output, miniaudio.Error] waits {
+) -> Result[Output, miniaudio.Error] {
     let c = sound.device_clock(producer)
     if c.rate != miniaudio.SAMPLE_RATE
         || c.frames != 0
@@ -110,7 +110,7 @@ fn refill(mut out: Output, limit: u64) -> Result[(), miniaudio.Error] {
     Ok(())
 }
 
-pub fn prime(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] waits {
+pub fn prime(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] {
     if miniaudio.device_state(mut out.dev) != miniaudio.Stopped {
         return Error(InvalidState)
     }
@@ -125,7 +125,7 @@ pub fn prime(mut out: Output) -> Result[sound.DeviceClock, miniaudio.Error] wait
     snapshot(mut out)
 }
 
-pub fn finish(take out: Output) -> Result[Finished, miniaudio.Error] waits {
+pub fn finish(take out: Output) -> Result[Finished, miniaudio.Error] {
     let Output(
         dev: mut dev,
         producer: take producer,
@@ -138,7 +138,11 @@ pub fn finish(take out: Output) -> Result[Finished, miniaudio.Error] waits {
     ) = take out
     miniaudio.stop_device(mut dev)?
     let final = miniaudio.device_stats_into(mut dev, mut stats)?
-    Ok(Finished(device: take dev, producer: take producer, stats: final))
+    Ok(Finished(
+        consumed: miniaudio.close_playback(take dev)?,
+        producer: take producer,
+        stats: final,
+    ))
 }
 
 pub opaque type InputPort: send {
@@ -199,7 +203,7 @@ fn drain(mut out: Output, events: Receiver[sound.Event]) {
     }
 }
 
-fn drive(take work: Work) -> Result[Finished, miniaudio.Error] waits {
+fn drive(take work: Work) -> Result[Finished, miniaudio.Error] {
     let Work(
         output: mut out,
         normal: take normal,
@@ -233,7 +237,7 @@ fn drive(take work: Work) -> Result[Finished, miniaudio.Error] waits {
     finish(take out)
 }
 
-pub fn launch(tasks: Tasks, take output: Output) -> Result[PlaybackTask, miniaudio.Error] waits {
+pub fn launch(tasks: Tasks, take output: Output) -> Result[PlaybackTask, miniaudio.Error] {
     let (a, normal): (Sender[sound.Event], Receiver[sound.Event]) = channel.new(128)
     let (b, priority): (Sender[sound.Event], Receiver[sound.Event]) = channel.new(32)
     let (c, windows): (Sender[List[sound.Ready]], Receiver[List[sound.Ready]]) = channel.new(2)
@@ -266,7 +270,7 @@ pub fn launch(tasks: Tasks, take output: Output) -> Result[PlaybackTask, miniaud
     ))
 }
 
-pub fn shutdown(take player: PlaybackTask) -> Result[Finished, miniaudio.Error] waits {
+pub fn shutdown(take player: PlaybackTask) -> Result[Finished, miniaudio.Error] {
     let PlaybackTask(input: _, terminate: take tx, started: _, handle: take handle) = take player
     let _ = channel.try_send(tx, ())
     match task.join(take handle) {

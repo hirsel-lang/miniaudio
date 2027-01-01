@@ -1,6 +1,6 @@
 // Adapted from Google SynthMark timing and virtual sink, Copyright (C) 2016, 2018 The Android Open Source Project.
 // Apache-2.0, see LICENSE.apache-2.0. Hirsel driver with a separate binary tape mode.
-fn tape(out: Stdout) waits {
+fn tape(out: Stdout) {
     let mut engine = result.unwrap(marks.engine())
     let mut pcm = marks.buffer(marks.BURST)
     let mut header = marks.buffer(1)
@@ -30,7 +30,7 @@ fn number(x: f64) -> String {
     take s
 }
 
-fn measure(mode: marks.Mode, clk: Clock, out: Stdout) -> Result[(), Exit] waits {
+fn measure(mode: marks.Mode, clk: Clock, out: Stdout) -> Result[(), Exit] {
     let mut e = result.unwrap(marks.engine())
     let mut state = marks.initial()
     let mut pcm = marks.buffer(marks.BURST)
@@ -151,7 +151,7 @@ fn measure(mode: marks.Mode, clk: Clock, out: Stdout) -> Result[(), Exit] waits 
     Ok(())
 }
 
-pub fn main(argv: Args, clk: Clock, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(argv: Args, clk: Clock, out: Stdout) -> Result[(), Exit] {
     if args.len(argv) != 1 {
         return Error(Exit(status: 2u8))
     }

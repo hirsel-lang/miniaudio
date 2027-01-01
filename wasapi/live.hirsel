@@ -98,7 +98,7 @@ fn decode(raw: Bytes) -> Result[List[Endpoint], Error] {
 }
 
 /// Active endpoints in both directions. A stopped audio service has none.
-pub fn endpoints(f: Foreign[miniaudio.Audio]) -> Result[List[Endpoint], Error] waits {
+pub fn endpoints(f: Foreign[miniaudio.Audio]) -> Result[List[Endpoint], Error] {
     let mut size = 65536u64
     loop {
         let mut raw = list.filled(size, 0u8)
@@ -124,7 +124,7 @@ pub fn open_live(
     target: DeviceTarget,
     capacity: u64,
     primed: Bytes,
-) -> Result[LiveSession, Error] waits {
+) -> Result[LiveSession, Error] {
     let mut id = ""
     let mut follows_default = false
     match target {
@@ -219,7 +219,7 @@ pub fn live_stats_into(mut s: LiveSession, mut out: Bytes) -> Result[DeviceState
 }
 
 /// Checks that the endpoint is still present, and still the default if it was opened as such.
-pub fn service_live(mut s: LiveSession) -> DeviceState waits {
+pub fn service_live(mut s: LiveSession) -> DeviceState {
     if s.state == Lost {
         return Lost
     }
@@ -237,7 +237,7 @@ pub fn service_live(mut s: LiveSession) -> DeviceState waits {
     s.state
 }
 
-pub fn stop_live(mut s: LiveSession) -> Result[(), Error] waits {
+pub fn stop_live(mut s: LiveSession) -> Result[(), Error] {
     let status = service.stop(s.stream.f, s.stream.p)
     if status < 0 {
         return Error(BackendError(status))

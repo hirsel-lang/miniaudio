@@ -163,8 +163,8 @@ fn invalidate(mut dev: Device) noalloc {
 
 fn detach(
     mut dev: Device,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] waits {
+    control: scoped fn(take Control) -> Result[u64, Error] nowait,
+) -> Result[(), Error] {
     if dev.proc_id == 0 {
         return Ok(())
     }
@@ -182,8 +182,8 @@ fn detach(
 
 pub fn stop_device(
     mut dev: Device,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] waits {
+    control: scoped fn(take Control) -> Result[u64, Error] nowait,
+) -> Result[(), Error] {
     detach(mut dev, control)?
     dev.session = session(dev.mode, dev.capacity)
     dev.state = Stopped
@@ -192,8 +192,8 @@ pub fn stop_device(
 
 pub fn close_device(
     take dev: Device,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), (Error, Device)] waits {
+    control: scoped fn(take Control) -> Result[u64, Error] nowait,
+) -> Result[(), (Error, Device)] {
     let mut owned = take dev
     match detach(mut owned, control) {
         Ok(()) => Ok(()),
@@ -204,8 +204,8 @@ pub fn close_device(
 fn attach(
     mut dev: Device,
     route: Route,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] waits {
+    control: scoped fn(take Control) -> Result[u64, Error] nowait,
+) -> Result[(), Error] {
     let Some(take port) = replace(mut dev.session.callback, None) else {
         return Error(InvalidState)
     }
@@ -235,8 +235,8 @@ fn attach(
 
 fn select_route(
     mut dev: Device,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[Route, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[Route, Error] {
     if device_state(dev) != Stopped {
         return Error(InvalidState)
     }
@@ -251,9 +251,9 @@ fn select_route(
 
 pub fn start_device(
     mut dev: Device,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-    control: scoped fn(take Control) -> Result[u64, Error],
-) -> Result[(), Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+    control: scoped fn(take Control) -> Result[u64, Error] nowait,
+) -> Result[(), Error] {
     let route = select_route(mut dev, read)?
     match attach(mut dev, route, control) {
         Ok(()) => Ok(()),
@@ -266,8 +266,8 @@ pub fn start_device(
 
 fn current_route(
     dev: Device,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[bool, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[bool, Error] {
     let endpoint = resolve(dev.mode, dev.target, read)?
     if endpoint.id != dev.uid || endpoint.object != dev.object {
         return Ok(false)
@@ -278,8 +278,8 @@ fn current_route(
 
 pub fn refresh_device(
     mut dev: Device,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> DeviceState waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> DeviceState {
     if device_state(dev) == Running {
         if current_route(dev, read) != Ok(true) {
             invalidate(mut dev)

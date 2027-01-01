@@ -18,7 +18,7 @@ fn expect(rx: Receiver[Action], action: Action) {
     assert(a == action)
 }
 
-fn control(h: Handle, op: coreaudio.Command) -> i32 waits {
+fn control(h: Handle, op: coreaudio.Command) -> i32 {
     match op {
         SetUsage(p, raw) => {
             assert(p.object == 32 && p.selector == 0x73757365 && p.element == 0)
@@ -43,7 +43,7 @@ fn control(h: Handle, op: coreaudio.Command) -> i32 waits {
     0
 }
 
-fn release(take h: Handle) waits {
+fn release(take h: Handle) {
     note(h, Release)
 }
 
@@ -53,11 +53,11 @@ fn begin(
     direction: u32,
     expected: Bytes,
     short: bool,
-) -> Result[coreaudio.RegistrationToken, coreaudio.Error] waits {
+) -> Result[coreaudio.RegistrationToken, coreaudio.Error] {
     coreaudio.start_registered(
         mut owner,
         read,
-        scoped fn(plan: coreaudio.Setup) -> Result[Handle, coreaudio.Error] waits {
+        scoped fn(plan: coreaudio.Setup) -> Result[Handle, coreaudio.Error] {
             assert(plan.object == 32 && plan.direction == direction && plan.rate == 48000)
             assert(plan.capacity == 3 && plan.widths == [1u32, 1u32])
             assert(coreaudio.token_number(plan.token) > 0)
@@ -100,7 +100,7 @@ fn reject_stats(_h: Handle, mut _raw: Bytes) -> i32 {
 fn invalid_snapshots(
     tx: Sender[Action],
     rx: Receiver[Action],
-) -> Result[(), coreaudio.Error] waits {
+) -> Result[(), coreaudio.Error] {
     let mut buf = zeros(40)
     for code in [-1i32, -2i32, -3i32, int.I32_MIN, 2i32, int.I32_MAX] {
         let mut owner = into_owner(coreaudio.open_device_on(Playback, Id("pair"), 2, 3)?)
@@ -152,7 +152,7 @@ fn invalid_snapshots(
     Ok(())
 }
 
-fn owner_law() -> Result[(), coreaudio.Error] waits {
+fn owner_law() -> Result[(), coreaudio.Error] {
     let (take tx, take rx): (Sender[Action], Receiver[Action]) = channel.new(12)
     invalid_snapshots(tx, rx)?
     let mut primed = zeros(40)
@@ -280,7 +280,7 @@ fn owner_law() -> Result[(), coreaudio.Error] waits {
     assert(fresh.playback_overruns == 0 && fresh.callback_frames_total == 0)
     let failed = coreaudio.close_registered(
         take owner,
-        scoped fn(h: Handle, op: coreaudio.Command) -> i32 waits {
+        scoped fn(h: Handle, op: coreaudio.Command) -> i32 {
             let code = control(h, op)
             match op {
                 DestroyIO => -71,
@@ -330,7 +330,7 @@ fn owner_law() -> Result[(), coreaudio.Error] waits {
     assert(
         coreaudio.refresh_registration(
             mut mic,
-            scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] waits {
+            scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
                 properties(p, 48000, false)
             },
         )

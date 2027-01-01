@@ -35,7 +35,7 @@ fn abs_f64(x: f64) -> f64 {
 fn law_ring_round_trip_without_device(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let ring_frames: u64 = 256
     let channels: u64 = 2
@@ -104,7 +104,7 @@ fn law_ring_round_trip_without_device(
 fn law_backend_availability_reporting(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let avail = miniaudio.backend_availability(f)?
     assert(avail.null_available)
@@ -135,7 +135,7 @@ fn law_backend_availability_reporting(
 fn law_device_enumeration_bounds(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let mut f = miniaudio.Context(audio: audio, clock: c, registry: None)
     if target.os == (Linux : target.Os) {
         let mut nodes: List[pipewire.DeviceInfo] = []
@@ -236,7 +236,7 @@ fn law_device_enumeration_bounds(
 fn law_default_device_flags_unique(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let avail = miniaudio.backend_availability(f)?
     let outs = miniaudio.list_playback_devices(f, miniaudio.MAX_DEVICES)?
@@ -277,7 +277,7 @@ fn law_default_device_flags_unique(
 fn law_headless_enumeration_repeated_and_null_safe(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     for _ in 0u64 .. 4u64 {
         let avail = miniaudio.backend_availability(f)?
@@ -325,7 +325,7 @@ fn registry_fixture(sink: String, source: String) -> Bytes {
 fn law_discovery_snapshots_and_null(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     if target.os == (Linux : target.Os) {
         for (sink, source) in [("A.out", "A.in"), ("B.out", "B.in")] {
             let raw = registry_fixture(sink, source)
@@ -381,7 +381,7 @@ fn law_discovery_snapshots_and_null(
 fn law_null_backend_clean_init_and_lifecycle(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let modes: List[miniaudio.DeviceMode] = [Playback, Capture, Duplex]
     for i in 0u64 .. list.len(modes) {
@@ -406,7 +406,7 @@ fn law_null_backend_clean_init_and_lifecycle(
 fn law_starved_and_flooded_frames_are_counted(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     // 700 frames end part way through the third 256-frame period.
     let mut samples: List[f32] = list.new()
@@ -465,7 +465,7 @@ fn law_starved_and_flooded_frames_are_counted(
 fn law_named_target_validation(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     match miniaudio.open_device_on(f, Playback, Id("sink"), 2, 256, true) {
         Error(BadArg) => {},
@@ -528,7 +528,7 @@ fn law_named_target_validation(
 fn law_named_capture_is_lazy(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.Context(audio: audio, clock: c, registry: None)
     let mut dev = miniaudio.open_device_on(f, Capture, Id("hma-test-absent"), 1, 256, false)?
     assert(miniaudio.device_state(mut dev) == Stopped)
@@ -578,7 +578,7 @@ fn virtual_pair(devices: miniaudio.DeviceList, target: String, other: String) ->
 fn law_virtual_named_unplug(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let f = miniaudio.discover(audio, c)?
     let outs = miniaudio.list_playback_devices(f, 2)?
     let ins = miniaudio.list_capture_devices(f, 2)?
@@ -690,7 +690,7 @@ fn law_virtual_named_unplug(
 fn law_live_output_reopen(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let ctx = miniaudio.discover(audio, c)?
     let endpoints = miniaudio.list_playback_devices(ctx, 64)?
     assert(endpoints.total_found > 0)

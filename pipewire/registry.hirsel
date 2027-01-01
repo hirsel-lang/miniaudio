@@ -158,13 +158,13 @@ pkg fn registry_result(code: i32, raw: Bytes) -> Result[Option[Inventory], Error
 }
 
 /// Resolve the same daemon as PCM registration. Only an unavailable connection yields None.
-pub fn inventory_if_present(f: Foreign[StreamService]) -> Result[Option[Inventory], Error] waits {
+pub fn inventory_if_present(f: Foreign[StreamService]) -> Result[Option[Inventory], Error] {
     let mut raw = list.filled(1048576, 0u8)
     let code = service.registry_enumerate(f, mut raw)
     registry_result(code, raw)
 }
 
-pub fn inventory(f: Foreign[StreamService]) -> Result[Inventory, Error] waits {
+pub fn inventory(f: Foreign[StreamService]) -> Result[Inventory, Error] {
     let Some(nodes) = inventory_if_present(f)? else {
         return Error(Disconnected)
     }

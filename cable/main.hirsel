@@ -140,7 +140,7 @@ fn expect(take got: Result[(), miniaudio.Error], code: i32) -> Result[(), String
 }
 
 // A PC without an audio device: no endpoints, and an ordinary error for a real device.
-fn none(ctx: miniaudio.Context) -> Result[(), String] waits {
+fn none(ctx: miniaudio.Context) -> Result[(), String] {
     let host = miniaudio.backend_availability(ctx) ?=> text
     if host.host_available || host.host_backend != Wasapi || host.active_backend != Null {
         return Error("an audio device")
@@ -152,7 +152,7 @@ fn none(ctx: miniaudio.Context) -> Result[(), String] waits {
 }
 
 // Windows refuses the microphone to this program. Playback is not affected.
-fn refused(ctx: miniaudio.Context) -> Result[(), String] waits {
+fn refused(ctx: miniaudio.Context) -> Result[(), String] {
     let mut out = miniaudio.open_device(ctx, Playback, 2, 4096, false) ?=> text
     miniaudio.start_device(mut out) ?=> text
     let mut inp = miniaudio.open_device(ctx, Capture, 1, 4096, false) ?=> text
@@ -164,7 +164,7 @@ type Pair {
     inp: miniaudio.Device,
 }
 
-fn pair(ctx: miniaudio.Context) -> Result[Pair, String] waits {
+fn pair(ctx: miniaudio.Context) -> Result[Pair, String] {
     let host = miniaudio.backend_availability(ctx) ?=> text
     if !host.host_available || host.active_backend != Wasapi {
         return Error("no audio device")
@@ -184,7 +184,7 @@ fn pair(ctx: miniaudio.Context) -> Result[Pair, String] waits {
 
 // Plays the signal into the cable and hears it at the other end, on two streams in a row. The
 // second pair of streams is released while it runs.
-fn through(ctx: miniaudio.Context, c: Clock, out: Stdout) -> Result[(), String] waits {
+fn through(ctx: miniaudio.Context, c: Clock, out: Stdout) -> Result[(), String] {
     let table = sine()
     let pcm = signal(table)
     let mut p = pair(ctx)?
@@ -218,7 +218,7 @@ fn through(ctx: miniaudio.Context, c: Clock, out: Stdout) -> Result[(), String] 
 }
 
 // The playback task of `sound_output` holds one looped tone on the cable for a second.
-fn output_task(ctx: miniaudio.Context, c: Clock, tasks: Tasks) -> Result[(), String] waits {
+fn output_task(ctx: miniaudio.Context, c: Clock, tasks: Tasks) -> Result[(), String] {
     let table = sine()
     let mut tone: Bytes = list.new()
     for i in 0u64 .. 96 {
@@ -274,7 +274,7 @@ fn output_task(ctx: miniaudio.Context, c: Clock, tasks: Tasks) -> Result[(), Str
 }
 
 // Streams until both devices are gone, for at most 30 s.
-fn unplug(ctx: miniaudio.Context, c: Clock, out: Stdout) -> Result[(), String] waits {
+fn unplug(ctx: miniaudio.Context, c: Clock, out: Stdout) -> Result[(), String] {
     let mut p = pair(ctx)?
     miniaudio.start_device(mut p.inp) ?=> text
     miniaudio.start_device(mut p.out) ?=> text
@@ -305,7 +305,7 @@ fn run(
     tasks: Tasks,
     out: Stdout,
     command: String,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     if command == "none" {
         none(ctx)
     } else if command == "refused" {
@@ -326,7 +326,7 @@ pub fn main(
     tasks: Tasks,
     out: Stdout,
     argv: Args,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let command = match args.get(argv, 0) {
         Some(word) => clone(word),
         None => "",

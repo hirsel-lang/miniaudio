@@ -58,7 +58,7 @@ fn trace(
     direction: u32,
     capacity: u64,
     props: Bytes,
-) -> Result[Trace, pipewire.Error] waits {
+) -> Result[Trace, pipewire.Error] {
     assert(capacity == 3 && direction <= 1)
     Ok(Trace(
         epoch: epoch,
@@ -82,7 +82,7 @@ fn trace(
     ))
 }
 
-fn connect(mut t: Trace, target: u32, flags: u32, format: Bytes) -> i32 waits {
+fn connect(mut t: Trace, target: u32, flags: u32, format: Bytes) -> i32 {
     assert(!t.connected && target == 0xffffffff && flags == 149)
     assert(format == format_fixture(t.direction == 1))
     t.connected = true
@@ -181,7 +181,7 @@ fn stats(mut t: Trace, mut output: Bytes) -> i32 {
     t.stats_status
 }
 
-fn stop(mut t: Trace) -> i32 waits {
+fn stop(mut t: Trace) -> i32 {
     assert(t.connected)
     t.stops += 1
     if t.fault != 0 {
@@ -216,12 +216,12 @@ fn negotiated(stereo: bool) -> Bytes {
     pod
 }
 
-fn opened(mode: pipewire.DeviceMode) -> Result[pipewire.Stream[Trace], pipewire.Error] waits {
+fn opened(mode: pipewire.DeviceMode) -> Result[pipewire.Stream[Trace], pipewire.Error] {
     let d = pipewire.open_device_on(mode, SystemDefault, 3)?
     pipewire.open_stream(0i32, take d, endpoints(), trace, calls())
 }
 
-fn ordering() -> Result[(), pipewire.Error] waits {
+fn ordering() -> Result[(), pipewire.Error] {
     let mut span = list.filled(200, 0x55u8)
     for code in 0u64 .. 125 {
         let mut s = opened(Playback)?
@@ -267,7 +267,7 @@ fn ordering() -> Result[(), pipewire.Error] waits {
     Ok(())
 }
 
-fn handover() -> Result[(), pipewire.Error] waits {
+fn handover() -> Result[(), pipewire.Error] {
     let mut d = pipewire.open_device_on(Playback, Id("output"), 3)?
     let pcm = b"abcdefghABCDEFGHijklmnopIJKLMNOP"
     assert(pipewire.push_playback(mut d, pcm)? == 3)
@@ -342,7 +342,7 @@ fn handover() -> Result[(), pipewire.Error] waits {
     Ok(())
 }
 
-fn failures() -> Result[(), pipewire.Error] waits {
+fn failures() -> Result[(), pipewire.Error] {
     let mut span = list.filled(180, 0xffu8)
     for cause in 0u64 .. 10 {
         let mut s = opened(Capture)?
@@ -394,7 +394,7 @@ fn failures() -> Result[(), pipewire.Error] waits {
     Ok(())
 }
 
-fn ack_races() -> Result[(), pipewire.Error] waits {
+fn ack_races() -> Result[(), pipewire.Error] {
     let mut span = list.filled(168, 0u8)
     for races in 0u64 .. 9 {
         let total = 3 + races * 2
@@ -438,7 +438,7 @@ fn ack_races() -> Result[(), pipewire.Error] waits {
     Ok(())
 }
 
-fn lost_snapshots() -> Result[(), pipewire.Error] waits {
+fn lost_snapshots() -> Result[(), pipewire.Error] {
     let mut span = list.filled(168, 0u8)
     let mut buf = list.filled(40, 0x55u8)
     for rc in [1i32, -1i32, -2i32, -3i32, 2i32] {
@@ -496,7 +496,7 @@ fn lost_snapshots() -> Result[(), pipewire.Error] waits {
     Ok(())
 }
 
-fn retained_events() -> Result[(), pipewire.Error] waits {
+fn retained_events() -> Result[(), pipewire.Error] {
     let mut span = list.filled(180, 0u8)
     let mut short = list.filled(16, 0xabu8)
     for field in 0u64 .. 7 {
@@ -687,7 +687,7 @@ fn fixed_formats() -> Result[(), pipewire.Error] {
 }
 
 @test
-fn stream_owner() -> Result[(), pipewire.Error] waits {
+fn stream_owner() -> Result[(), pipewire.Error] {
     fixed_formats()?
     ordering()?
     handover()?

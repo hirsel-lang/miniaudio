@@ -1,12 +1,12 @@
 resource type Registration: send {
     f: Foreign[StreamService],
     p: foreign.Ptr[StreamKind],
-    release: fn(Foreign[StreamService], take foreign.Ptr[StreamKind]) waits,
+    release: fn(Foreign[StreamService], take foreign.Ptr[StreamKind]),
 } drop(r) {
     (r.release)(r.f, r.p)
 }
 
-fn free_stream(f: Foreign[StreamService], take p: foreign.Ptr[StreamKind]) waits {
+fn free_stream(f: Foreign[StreamService], take p: foreign.Ptr[StreamKind]) {
     service.stream_release(f, p)
 }
 
@@ -21,7 +21,7 @@ fn register(
     direction: u32,
     capacity: u64,
     props: Bytes,
-) -> Result[Registration, Error] waits {
+) -> Result[Registration, Error] {
     let mut code: List[i32] = [0i32]
     let Some(p) = service.stream_new(f, epoch, direction, capacity, props, mut code) else {
         return Error(status(code[0]))
@@ -39,7 +39,7 @@ fn register(
     }
 }
 
-fn connect(mut r: Registration, target: u32, flags: u32, param: Bytes) -> i32 waits {
+fn connect(mut r: Registration, target: u32, flags: u32, param: Bytes) -> i32 {
     service.stream_connect(r.f, r.p, target, flags, param)
 }
 
@@ -63,7 +63,7 @@ fn stats(mut r: Registration, mut out: Bytes) -> i32 {
     service.stats(r.f, r.p, mut out)
 }
 
-fn stop(mut r: Registration) -> i32 waits {
+fn stop(mut r: Registration) -> i32 {
     service.stop(r.f, r.p)
 }
 
@@ -71,7 +71,7 @@ fn start_live(
     f: Foreign[StreamService],
     take dev: Device,
     devices: Inventory,
-) -> Result[Stream[Registration], Error] waits {
+) -> Result[Stream[Registration], Error] {
     let calls: StreamCalls[
         Registration,
     ] = StreamCalls(
@@ -90,7 +90,7 @@ pub fn open_live(
     f: Foreign[StreamService],
     take dev: Device,
     devices: Inventory,
-) -> Result[LiveSession, Error] waits {
+) -> Result[LiveSession, Error] {
     let pod = list.filled(65536, 0u8)
     let stream = start_live(f, take dev, devices)?
     Ok(LiveSession(stream: take stream, pod: take pod))
@@ -128,11 +128,11 @@ pub fn live_stats_into(mut s: LiveSession, mut out: Bytes) -> Result[DeviceStats
     owner_stats(mut s.stream, mut out)
 }
 
-pub fn stop_live(mut s: LiveSession) -> Result[(), Error] waits {
+pub fn stop_live(mut s: LiveSession) -> Result[(), Error] {
     stop_stream(mut s.stream)
 }
 
-pub fn reopen_live(mut s: LiveSession, devices: Inventory) -> Result[(), Error] waits {
+pub fn reopen_live(mut s: LiveSession, devices: Inventory) -> Result[(), Error] {
     stop_live(mut s)?
     let mode = s.stream.device.mode
     let stride: u64 = if mode == Playback {
@@ -151,11 +151,11 @@ pub fn reopen_live(mut s: LiveSession, devices: Inventory) -> Result[(), Error] 
     Ok(())
 }
 
-pub fn close_live(take s: LiveSession) waits {
+pub fn close_live(take s: LiveSession) {
     let _ = take s
 }
 
-pub fn reclaim_live(take s: LiveSession) -> Result[Device, Error] waits {
+pub fn reclaim_live(take s: LiveSession) -> Result[Device, Error] {
     let LiveSession(stream: take stream, ..) = take s
     reclaim_device(take stream)
 }

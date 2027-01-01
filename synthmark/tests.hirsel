@@ -1,5 +1,5 @@
 @test
-fn law_graph_worker_publication(tasks: Tasks) -> Result[(), sound.Error] waits {
+fn law_graph_worker_publication(tasks: Tasks) -> Result[(), sound.Error] {
     let format = sound.Format(rate: 48000, channels: 1)
     let request = sound.Build(
         publication: sound.Publication(epoch: 1, generation: 2, first: 12),

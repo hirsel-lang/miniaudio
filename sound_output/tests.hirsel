@@ -1,9 +1,3 @@
-fn zero_bytes(size: u64) -> Bytes {
-    let mut b: Bytes = list.with_capacity(size)
-    list.fill(mut b, size, 0)
-    b
-}
-
 fn pack_f32_le(samples: List[f32]) -> Bytes {
     let n = list.len(samples)
     let mut out: Bytes = list.with_capacity(n * 4)
@@ -21,7 +15,7 @@ fn read_f32_le(buf: Bytes, sample_index: u64) -> f32 {
 fn test_output(
     f: Foreign[miniaudio.Audio],
     clock: Clock,
-) -> Result[sound_output.Output, miniaudio.Error] waits {
+) -> Result[sound_output.Output, miniaudio.Error] {
     let mono = sound.Format(rate: 48000, channels: 1)
     let bed = sound.Input(
         format: mono,
@@ -67,7 +61,7 @@ type Trigger: send {
     start: u64
 }
 
-fn trigger(take t: Trigger) -> u64 waits {
+fn trigger(take t: Trigger) -> u64 {
     host.sleep_until(t.clock, t.start + 20000000)
     result
         .unwrap(sound_output.post(
@@ -82,7 +76,7 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
     tasks: Tasks,
     f: Foreign[miniaudio.Audio],
     clock: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let player = sound_output.launch(tasks, test_output(f, clock)?)?
     let before = sound_output.started(player)
     let start = host.mono_ns(clock)
@@ -97,7 +91,7 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
     let sent = result.unwrap(task.join(take input))
     assert(sent >= start + 20000000 && sent < resumed)
     let done = sound_output.shutdown(take player)?
-    let sound_output.Finished(device: mut dev, producer: take p, stats: stats) = take done
+    let sound_output.Finished(consumed: take pcm, producer: take p, stats: stats) = take done
     let frames = stats.callback_frames_total - before.frames
     let expected = (resumed - start) * 48000 / 1000000000
     assert(frames + 960 >= expected && frames <= expected + 960)
@@ -117,9 +111,8 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
         }
     }
     assert(onset)
-    let mut pcm = zero_bytes(8192 * 8)
-    let count = miniaudio.pull_null_consumed(mut dev, mut pcm)?
-    miniaudio.close_device(take dev)
+    assert(list.len(pcm) % 8 == 0)
+    let count = list.len(pcm) / 8
     assert(count >= 3840)
     for i in 0u64 .. count {
         let sample = if i == 3000 {
@@ -139,7 +132,7 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(
 fn law_stalled_producer_grows_queue(
     f: Foreign[miniaudio.Audio],
     clock: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let mut out = test_output(f, clock)?
     let _ = sound_output.prime(mut out)?
     host.sleep_until(clock, host.mono_ns(clock) + 60000000)

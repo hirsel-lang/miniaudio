@@ -29,13 +29,13 @@ pub fn encode_properties(properties: List[(String, String)]) -> Result[Bytes, Er
 }
 
 pkg type StreamCalls[S]: send {
-    connect: fn(mut S, u32, u32, Bytes) -> i32 waits,
-    event: fn(mut S, mut List[u64], mut Bytes) -> i32,
-    accept: fn(mut S, u64, u64, u32) -> i32,
-    push: fn(mut S, Bytes) -> i32,
-    pull: fn(mut S, mut Bytes) -> i32,
-    stats: fn(mut S, mut Bytes) -> i32,
-    stop: fn(mut S) -> i32 waits,
+    connect: fn(mut S, u32, u32, Bytes) -> i32,
+    event: fn(mut S, mut List[u64], mut Bytes) -> i32 nowait,
+    accept: fn(mut S, u64, u64, u32) -> i32 nowait,
+    push: fn(mut S, Bytes) -> i32 nowait,
+    pull: fn(mut S, mut Bytes) -> i32 nowait,
+    stats: fn(mut S, mut Bytes) -> i32 nowait,
+    stop: fn(mut S) -> i32,
 }
 
 pkg type Decision: key + send = Idle | Due | Overtaken
@@ -66,9 +66,9 @@ pkg fn open_stream[G, S](
     grant: G,
     take device: Device,
     devices: Inventory,
-    create: fn(G, u64, u32, u64, Bytes) -> Result[S, Error] waits,
+    create: fn(G, u64, u32, u64, Bytes) -> Result[S, Error],
     take calls: StreamCalls[S],
-) -> Result[Stream[S], Error] waits {
+) -> Result[Stream[S], Error] {
     let mut d = take device
     let c = start_device(mut d, devices)?
     let props = encode_properties(c.properties)?
@@ -283,7 +283,7 @@ pkg fn owner_stats[S](mut s: Stream[S], mut out: Bytes) -> Result[DeviceStats, E
     Ok(stats)
 }
 
-pkg fn stop_stream[S](mut s: Stream[S]) -> Result[(), Error] waits {
+pkg fn stop_stream[S](mut s: Stream[S]) -> Result[(), Error] {
     if s.device.state == Stopped {
         return Ok(())
     }
@@ -297,7 +297,7 @@ pkg fn stop_stream[S](mut s: Stream[S]) -> Result[(), Error] waits {
     Ok(())
 }
 
-pkg fn reclaim_device[S](take owner: Stream[S]) -> Result[Device, Error] waits {
+pkg fn reclaim_device[S](take owner: Stream[S]) -> Result[Device, Error] {
     if owner.device.state != Stopped {
         return Error(InvalidState)
     }

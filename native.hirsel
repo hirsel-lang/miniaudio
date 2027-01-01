@@ -4,7 +4,7 @@ pub fn accept(
     epoch: u64,
     sequence: u64,
     running: u32,
-) -> i32
+) -> i32 nowait
 
 pub fn stream_connect(
     f: Foreign[miniaudio.Audio],
@@ -12,14 +12,14 @@ pub fn stream_connect(
     target_id: u32,
     flags: u32,
     param: Bytes,
-) -> i32 waits
+) -> i32
 
 pub fn event(
     f: Foreign[miniaudio.Audio],
     s: foreign.Ptr[miniaudio.DeviceHandle],
     mut header: List[u64],
     mut pod: Bytes,
-) -> i32
+) -> i32 nowait
 
 pub fn stream_new(
     f: Foreign[miniaudio.Audio],
@@ -28,30 +28,30 @@ pub fn stream_new(
     capacity: u64,
     props: Bytes,
     mut status: List[i32],
-) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
 
 pub fn pull(
     f: Foreign[miniaudio.Audio],
     r: foreign.Ptr[miniaudio.DeviceHandle],
     mut pcm: Bytes,
-) -> i32
+) -> i32 nowait
 
-pub fn push(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle], pcm: Bytes) -> i32
+pub fn push(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle], pcm: Bytes) -> i32 nowait
 
 pub fn stream_release(
     f: Foreign[miniaudio.Audio],
     take r: foreign.Ptr[miniaudio.DeviceHandle],
-) waits
+)
 
 pub fn stats(
     f: Foreign[miniaudio.Audio],
     r: foreign.Ptr[miniaudio.DeviceHandle],
     mut out: Bytes,
-) -> i32
+) -> i32 nowait
 
-pub fn stop(f: Foreign[miniaudio.Audio], s: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
+pub fn stop(f: Foreign[miniaudio.Audio], s: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
 
-pub fn registry_enumerate(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+pub fn registry_enumerate(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32
 
 pub fn create_io(
     f: Foreign[miniaudio.Audio],
@@ -61,13 +61,13 @@ pub fn create_io(
     widths: List[u32],
     capacity: u64,
     mut status: List[i32],
-) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]
 
-pub fn destroy_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
+pub fn destroy_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
 
-pub fn start_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
+pub fn start_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
 
-pub fn stop_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32 waits
+pub fn stop_io(f: Foreign[miniaudio.Audio], r: foreign.Ptr[miniaudio.DeviceHandle]) -> i32
 
 pub fn property_get(
     f: Foreign[miniaudio.Audio],
@@ -75,38 +75,38 @@ pub fn property_get(
     addr: List[u32],
     mut size: List[u32],
     mut out: Bytes,
-) -> i32 waits
+) -> i32
 
 pub fn text_get(
     f: Foreign[miniaudio.Audio],
     object: u32,
     addr: List[u32],
     mut status: List[i32],
-) -> Option[foreign.Ptr[coreaudio.CFText]] waits
+) -> Option[foreign.Ptr[coreaudio.CFText]]
 
 pub fn property_size(
     f: Foreign[miniaudio.Audio],
     object: u32,
     addr: List[u32],
     mut size: List[u32],
-) -> i32 waits
+) -> i32
 
 pub fn set_usage(
     f: Foreign[miniaudio.Audio],
     r: foreign.Ptr[miniaudio.DeviceHandle],
     addr: List[u32],
     usage: Bytes,
-) -> i32 waits
+) -> i32
 
-pub fn release_text(f: Foreign[miniaudio.Audio], take text: foreign.Ptr[coreaudio.CFText]) waits
+pub fn release_text(f: Foreign[miniaudio.Audio], take text: foreign.Ptr[coreaudio.CFText])
 
 pub fn text_utf8(
     f: Foreign[miniaudio.Audio],
     text: foreign.Ptr[coreaudio.CFText],
     mut out: Bytes,
-) -> u8 waits
+) -> u8
 
-pub fn endpoints(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+pub fn endpoints(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32
 
 pub fn endpoint_open(
     f: Foreign[miniaudio.Audio],
@@ -114,4 +114,4 @@ pub fn endpoint_open(
     capacity: u64,
     endpoint: Bytes,
     mut status: List[i32],
-) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]]

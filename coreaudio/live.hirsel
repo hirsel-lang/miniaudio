@@ -3,7 +3,7 @@ pub opaque type CFText {}
 resource type Owned[K]: send {
     f: Foreign[HalService],
     p: foreign.Ptr[K],
-    release: fn(Foreign[HalService], take foreign.Ptr[K]) waits,
+    release: fn(Foreign[HalService], take foreign.Ptr[K]),
 } drop(r) {
     (r.release)(r.f, r.p)
 }
@@ -12,11 +12,11 @@ type TextRef = Owned[CFText]
 
 type RegisteredIO = Owned[Registration]
 
-fn free_text(f: Foreign[HalService], take p: foreign.Ptr[CFText]) waits {
+fn free_text(f: Foreign[HalService], take p: foreign.Ptr[CFText]) {
     service.release_text(f, p)
 }
 
-fn free_io(f: Foreign[HalService], take p: foreign.Ptr[Registration]) waits {
+fn free_io(f: Foreign[HalService], take p: foreign.Ptr[Registration]) {
     service.stream_release(f, p)
 }
 
@@ -26,7 +26,7 @@ pub opaque type LiveSession: send {
     token: RegistrationToken,
 }
 
-fn get_text(f: Foreign[HalService], p: Property) -> Result[TextRef, Error] waits {
+fn get_text(f: Foreign[HalService], p: Property) -> Result[TextRef, Error] {
     let mut code: List[i32] = [0]
     let Some(ref) = service.text_get(f, p.object, address_words(p), mut code) else {
         checked_status(code[0])?
@@ -45,19 +45,19 @@ fn get_text(f: Foreign[HalService], p: Property) -> Result[TextRef, Error] waits
     }
 }
 
-fn utf8(t: TextRef, mut out: Bytes) -> u8 waits {
+fn utf8(t: TextRef, mut out: Bytes) -> u8 {
     service.text_utf8(t.f, t.p, mut out)
 }
 
-fn release_text(take t: TextRef) waits {
+fn release_text(take t: TextRef) {
     let Owned(f: f, p: p, ..) = take t
     free_text(f, p)
 }
 
-fn read_live(f: Foreign[HalService], address: Property) -> Result[Bytes, Error] waits {
+fn read_live(f: Foreign[HalService], address: Property) -> Result[Bytes, Error] {
     read_property(
         address,
-        scoped fn(op: PropertyCall, mut out: Bytes) -> Result[u64, Error] waits {
+        scoped fn(op: PropertyCall, mut out: Bytes) -> Result[u64, Error] {
             let mut size: List[u32] = [int.narrow(list.len(out))]
             let code = match op {
                 AudioObjectGetPropertyDataSize(
@@ -70,7 +70,7 @@ fn read_live(f: Foreign[HalService], address: Property) -> Result[Bytes, Error] 
             checked_status(code)?
             Ok(int.widen(size[0]))
         },
-        scoped fn(p: Property) -> Result[TextRef, Error] waits {
+        scoped fn(p: Property) -> Result[TextRef, Error] {
             get_text(f, p)
         },
         utf8,
@@ -82,17 +82,17 @@ pub fn enumerate_live(
     f: Foreign[HalService],
     mode: DeviceMode,
     limit: u64,
-) -> Result[DeviceList, Error] waits {
+) -> Result[DeviceList, Error] {
     enumerate_devices(
         mode,
         limit,
-        scoped fn(p: Property) -> Result[Bytes, Error] waits {
+        scoped fn(p: Property) -> Result[Bytes, Error] {
             read_live(f, p)
         },
     )
 }
 
-fn create(f: Foreign[HalService], plan: Setup) -> Result[RegisteredIO, Error] waits {
+fn create(f: Foreign[HalService], plan: Setup) -> Result[RegisteredIO, Error] {
     let mut code: List[i32] = [0]
     let Some(
         p,
@@ -121,7 +121,7 @@ fn create(f: Foreign[HalService], plan: Setup) -> Result[RegisteredIO, Error] wa
     }
 }
 
-fn control(r: RegisteredIO, op: Command) -> i32 waits {
+fn control(r: RegisteredIO, op: Command) -> i32 {
     match op {
         SetUsage(p, data) => service.set_usage(r.f, r.p, address_words(p), data),
         StartIO => service.start_io(r.f, r.p),
@@ -142,7 +142,7 @@ fn stats(r: RegisteredIO, mut out: Bytes) -> i32 {
     service.stats(r.f, r.p, mut out)
 }
 
-fn release_io(take r: RegisteredIO) waits {
+fn release_io(take r: RegisteredIO) {
     let Owned(f: f, p: p, ..) = take r
     free_io(f, p)
 }
@@ -150,13 +150,13 @@ fn release_io(take r: RegisteredIO) waits {
 fn start_live(
     f: Foreign[HalService],
     mut owner: Owner[RegisteredIO],
-) -> Result[RegistrationToken, Error] waits {
+) -> Result[RegistrationToken, Error] {
     start_registered(
         mut owner,
-        scoped fn(p: Property) -> Result[Bytes, Error] waits {
+        scoped fn(p: Property) -> Result[Bytes, Error] {
             read_live(f, p)
         },
-        scoped fn(plan: Setup) -> Result[RegisteredIO, Error] waits {
+        scoped fn(plan: Setup) -> Result[RegisteredIO, Error] {
             create(f, plan)
         },
         control,
@@ -165,7 +165,7 @@ fn start_live(
     )
 }
 
-pub fn open_live(f: Foreign[HalService], take dev: Device) -> Result[LiveSession, Error] waits {
+pub fn open_live(f: Foreign[HalService], take dev: Device) -> Result[LiveSession, Error] {
     let ready: Result[Owner[RegisteredIO], (Error, Device)] = handover(take dev)
     let mut owner = match take ready {
         Ok(take o) => take o,
@@ -179,11 +179,11 @@ pub fn live_state(s: LiveSession) -> DeviceState noalloc {
     registration_state(s.owner)
 }
 
-pub fn service_live(mut s: LiveSession) -> DeviceState waits {
+pub fn service_live(mut s: LiveSession) -> DeviceState {
     let f = s.f
     refresh_registration(
         mut s.owner,
-        scoped fn(p: Property) -> Result[Bytes, Error] waits {
+        scoped fn(p: Property) -> Result[Bytes, Error] {
             read_live(f, p)
         },
     )
@@ -201,16 +201,16 @@ pub fn live_stats_into(mut s: LiveSession, mut out: Bytes) -> Result[DeviceStats
     registered_stats_into(mut s.owner, s.token, mut out, stats)
 }
 
-pub fn stop_live(mut s: LiveSession) -> Result[(), Error] waits {
+pub fn stop_live(mut s: LiveSession) -> Result[(), Error] {
     stop_registered(mut s.owner, control, release_io)
 }
 
-pub fn reopen_live(mut s: LiveSession) -> Result[(), Error] waits {
+pub fn reopen_live(mut s: LiveSession) -> Result[(), Error] {
     stop_live(mut s)?
     s.token = start_live(s.f, mut s.owner)?
     Ok(())
 }
 
-pub fn close_live(take s: LiveSession) waits {
+pub fn close_live(take s: LiveSession) {
     let _ = take s
 }

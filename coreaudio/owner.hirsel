@@ -34,8 +34,8 @@ pub fn registration_state[R](owner: Owner[R]) -> DeviceState noalloc {
 
 pub fn refresh_registration[R](
     mut owner: Owner[R],
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> DeviceState waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> DeviceState {
     refresh_device(mut owner.device, read)
 }
 
@@ -154,9 +154,9 @@ fn enable[R](
     mut owner: Owner[R],
     token: RegistrationToken,
     route: Route,
-    control: scoped fn(R, Command) -> i32 waits,
-    push: scoped fn(R, Bytes) -> i32,
-) -> Result[(), Error] waits {
+    control: scoped fn(R, Command) -> i32,
+    push: scoped fn(R, Bytes) -> i32 nowait,
+) -> Result[(), Error] {
     if !matches_registration(owner, token) {
         return Error(InvalidState)
     }
@@ -181,12 +181,12 @@ fn enable[R](
 
 pub fn start_registered[R](
     mut owner: Owner[R],
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-    create_io: scoped fn(Setup) -> Result[R, Error] waits,
-    control: scoped fn(R, Command) -> i32 waits,
-    push: scoped fn(R, Bytes) -> i32,
-    release_io: scoped fn(take R) waits,
-) -> Result[RegistrationToken, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+    create_io: scoped fn(Setup) -> Result[R, Error],
+    control: scoped fn(R, Command) -> i32,
+    push: scoped fn(R, Bytes) -> i32 nowait,
+    release_io: scoped fn(take R),
+) -> Result[RegistrationToken, Error] {
     if option.is_some(owner.registration) || owner.serial == int.U64_MAX {
         return Error(InvalidState)
     }
@@ -222,9 +222,9 @@ pub fn start_registered[R](
 
 fn quiesce[R](
     mut owner: Owner[R],
-    control: scoped fn(R, Command) -> i32 waits,
-    release_io: scoped fn(take R) waits,
-) -> Result[(), Error] waits {
+    control: scoped fn(R, Command) -> i32,
+    release_io: scoped fn(take R),
+) -> Result[(), Error] {
     let Some(r) = owner.registration else {
         return Ok(())
     }
@@ -244,9 +244,9 @@ fn quiesce[R](
 
 pub fn stop_registered[R](
     mut owner: Owner[R],
-    control: scoped fn(R, Command) -> i32 waits,
-    release_io: scoped fn(take R) waits,
-) -> Result[(), Error] waits {
+    control: scoped fn(R, Command) -> i32,
+    release_io: scoped fn(take R),
+) -> Result[(), Error] {
     quiesce(mut owner, control, release_io)?
     owner.device.session = session(owner.device.mode, owner.device.capacity)
     owner.device.state = Stopped
@@ -257,9 +257,9 @@ pub fn stop_registered[R](
 
 pub fn close_registered[R](
     take owner: Owner[R],
-    control: scoped fn(R, Command) -> i32 waits,
-    release_io: scoped fn(take R) waits,
-) -> Result[(), (Error, Owner[R])] waits {
+    control: scoped fn(R, Command) -> i32,
+    release_io: scoped fn(take R),
+) -> Result[(), (Error, Owner[R])] {
     let mut held = take owner
     match quiesce(mut held, control, release_io) {
         Ok(()) => Ok(()),
@@ -275,7 +275,7 @@ pub fn push_registered[R](
     mut owner: Owner[R],
     token: RegistrationToken,
     pcm: Bytes,
-    push: scoped fn(R, Bytes) -> i32,
+    push: scoped fn(R, Bytes) -> i32 nowait,
 ) -> Result[u64, Error] {
     if !live(owner, token) {
         return Error(InvalidState)
@@ -297,7 +297,7 @@ pub fn pull_registered[R](
     mut owner: Owner[R],
     token: RegistrationToken,
     mut pcm: Bytes,
-    pull: scoped fn(R, mut Bytes) -> i32,
+    pull: scoped fn(R, mut Bytes) -> i32 nowait,
 ) -> Result[u64, Error] {
     if !live(owner, token) {
         return Error(InvalidState)
@@ -320,7 +320,7 @@ pub fn registered_stats_into[R](
     mut owner: Owner[R],
     token: RegistrationToken,
     mut buf: Bytes,
-    stats: scoped fn(R, mut Bytes) -> i32,
+    stats: scoped fn(R, mut Bytes) -> i32 nowait,
 ) -> Result[DeviceStats, Error] {
     if !live(owner, token) {
         return Error(InvalidState)

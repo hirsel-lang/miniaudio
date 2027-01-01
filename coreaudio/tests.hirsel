@@ -141,7 +141,7 @@ fn properties(
     p: coreaudio.Property,
     hz: u64,
     online: bool,
-) -> Result[Bytes, coreaudio.Error] waits {
+) -> Result[Bytes, coreaudio.Error] {
     let value = property_value(p, hz, online)?
     let text = p.selector == 0x75696420 || p.selector == 0x6c6e616d
     let mut released = false
@@ -150,7 +150,7 @@ fn properties(
         scoped fn(
             op: coreaudio.PropertyCall,
             mut data: Bytes,
-        ) -> Result[u64, coreaudio.Error] waits {
+        ) -> Result[u64, coreaudio.Error] {
             match op {
                 AudioObjectGetPropertyDataSize(address) => {
                     assert(p == address)
@@ -171,17 +171,17 @@ fn properties(
         },
         scoped fn(
             address: coreaudio.Property,
-        ) -> Result[coreaudio.Property, coreaudio.Error] waits {
+        ) -> Result[coreaudio.Property, coreaudio.Error] {
             assert(text && p == address)
             Ok(address)
         },
-        scoped fn(reference: coreaudio.Property, mut data: Bytes) -> u8 waits {
+        scoped fn(reference: coreaudio.Property, mut data: Bytes) -> u8 {
             assert(p == reference && list.len(data) == 1025)
             list.copy_from_slice(mut data, 0, value)
             data[list.len(value)] = 0
             1
         },
-        scoped fn(take reference: coreaudio.Property) waits {
+        scoped fn(take reference: coreaudio.Property) {
             assert(p == reference && !released)
             released = true
         },
@@ -190,7 +190,7 @@ fn properties(
     take reply
 }
 
-fn read(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] waits {
+fn read(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
     properties(p, 48000, true)
 }
 
@@ -234,10 +234,10 @@ fn operate(mut b: Bus, take op: coreaudio.Control) -> Result[u64, coreaudio.Erro
     }
 }
 
-fn start(mut dev: coreaudio.Device, mut b: Bus, hz: u64) -> Result[(), coreaudio.Error] waits {
+fn start(mut dev: coreaudio.Device, mut b: Bus, hz: u64) -> Result[(), coreaudio.Error] {
     coreaudio.start_device(
         mut dev,
-        scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] waits {
+        scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
             properties(p, hz, true)
         },
         scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
@@ -246,7 +246,7 @@ fn start(mut dev: coreaudio.Device, mut b: Bus, hz: u64) -> Result[(), coreaudio
     )
 }
 
-fn stop(mut dev: coreaudio.Device, mut b: Bus) -> Result[(), coreaudio.Error] waits {
+fn stop(mut dev: coreaudio.Device, mut b: Bus) -> Result[(), coreaudio.Error] {
     coreaudio.stop_device(
         mut dev,
         scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
@@ -255,7 +255,7 @@ fn stop(mut dev: coreaudio.Device, mut b: Bus) -> Result[(), coreaudio.Error] wa
     )
 }
 
-fn close(take dev: coreaudio.Device, mut b: Bus) waits {
+fn close(take dev: coreaudio.Device, mut b: Bus) {
     let done = coreaudio.close_device(
         take dev,
         scoped fn(take op: coreaudio.Control) -> Result[u64, coreaudio.Error] {
@@ -277,7 +277,7 @@ fn sample(id: u64) -> f32 noalloc {
     v / 65536.0f32
 }
 
-fn loopback(capacity: u64, split: bool) -> Result[(), coreaudio.Error] waits {
+fn loopback(capacity: u64, split: bool) -> Result[(), coreaudio.Error] {
     let mut out = bus()
     let mut mic = bus()
     let mut speaker = coreaudio.open_device_on(
@@ -466,7 +466,7 @@ fn near(pcm: Bytes, offset: u64, expected: f64) noalloc {
     assert(float.lt(float.abs(float.widen(actual) * 65536.0 - expected), 0.001))
 }
 
-fn conversion(hz: u64) -> Result[(), coreaudio.Error] waits {
+fn conversion(hz: u64) -> Result[(), coreaudio.Error] {
     let mut out = bus()
     let mut mic = bus()
     let mut speaker = coreaudio.open_device_on(Playback, SystemDefault, 2, 8192)?
@@ -584,7 +584,7 @@ fn conversion(hz: u64) -> Result[(), coreaudio.Error] waits {
 }
 
 @test
-fn hal_loopback() -> Result[(), coreaudio.Error] waits {
+fn hal_loopback() -> Result[(), coreaudio.Error] {
     owner_law()?
     let l = coreaudio.list_playback_devices(1, read)?
     assert(
@@ -609,7 +609,7 @@ fn hal_loopback() -> Result[(), coreaudio.Error] waits {
     let mut b = bus()
     let refused = coreaudio.start_device(
         mut dev,
-        scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] waits {
+        scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
             let mut raw = read(p)?
             if p.selector == 0x73666d74 {
                 list.set_word_le(mut raw, 12, 12u32)
@@ -631,7 +631,7 @@ fn hal_loopback() -> Result[(), coreaudio.Error] waits {
     assert(
         coreaudio.refresh_device(
             mut dev,
-            scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] waits {
+            scoped fn(p: coreaudio.Property) -> Result[Bytes, coreaudio.Error] {
                 properties(p, 48000, false)
             },
         )
@@ -669,7 +669,7 @@ fn hal_loopback() -> Result[(), coreaudio.Error] waits {
 }
 
 @test
-fn live_playback(f: Foreign[coreaudio.HalService], c: Clock) -> Result[(), coreaudio.Error] waits {
+fn live_playback(f: Foreign[coreaudio.HalService], c: Clock) -> Result[(), coreaudio.Error] {
     let nodes = coreaudio.enumerate_live(f, Playback, 64)?
     assert(nodes.total_found > 0)
     let mut d = coreaudio.open_device_on(Playback, SystemDefault, 2, 8192)?

@@ -102,11 +102,11 @@ fn readable(p: Property) -> bool noalloc {
 
 pub fn read_property[T](
     address: Property,
-    call: scoped fn(PropertyCall, mut Bytes) -> Result[u64, Error] waits,
-    text_get: scoped fn(Property) -> Result[T, Error] waits,
-    text_utf8: scoped fn(T, mut Bytes) -> u8 waits,
-    release_text: scoped fn(take T) waits,
-) -> Result[Bytes, Error] waits {
+    call: scoped fn(PropertyCall, mut Bytes) -> Result[u64, Error],
+    text_get: scoped fn(Property) -> Result[T, Error],
+    text_utf8: scoped fn(T, mut Bytes) -> u8,
+    release_text: scoped fn(take T),
+) -> Result[Bytes, Error] {
     if !readable(address) {
         return Error(BadProperty)
     }
@@ -233,8 +233,8 @@ fn layout(data: Bytes) -> Result[Layout, Error] noalloc {
 
 fn default_object(
     mode: DeviceMode,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[u32, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[u32, Error] {
     let selector = if mode == Capture {
         DEFAULT_INPUT
     } else {
@@ -247,8 +247,8 @@ fn describe(
     object: u32,
     scope: u32,
     default_id: u32,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[DeviceInfo, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceInfo, Error] {
     if object == 0 || scalar(read(property(object, ALIVE, GLOBAL))?)? == 0 {
         return Error(Missing)
     }
@@ -275,7 +275,7 @@ fn describe(
     ))
 }
 
-fn objects(read: scoped fn(Property) -> Result[Bytes, Error] waits) -> Result[Bytes, Error] waits {
+fn objects(read: scoped fn(Property) -> Result[Bytes, Error]) -> Result[Bytes, Error] {
     let ids = read(property(SYSTEM, DEVICES, GLOBAL))?
     if list.len(ids) % 4 != 0 || list.len(ids) > 4096 * 4 {
         return Error(BadProperty)
@@ -286,8 +286,8 @@ fn objects(read: scoped fn(Property) -> Result[Bytes, Error] waits) -> Result[By
 pub fn enumerate_devices(
     mode: DeviceMode,
     limit: u64,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[DeviceList, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceList, Error] {
     if limit > MAX_DEVICES {
         return Error(BadArg)
     }
@@ -310,23 +310,23 @@ pub fn enumerate_devices(
 
 pub fn list_playback_devices(
     limit: u64,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[DeviceList, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceList, Error] {
     enumerate_devices(Playback, limit, read)
 }
 
 pub fn list_capture_devices(
     limit: u64,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[DeviceList, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceList, Error] {
     enumerate_devices(Capture, limit, read)
 }
 
 fn resolve(
     mode: DeviceMode,
     target: DeviceTarget,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[DeviceInfo, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[DeviceInfo, Error] {
     match target {
         SystemDefault => {
             let id = default_object(mode, read)?
@@ -377,8 +377,8 @@ fn validate_format(raw: Bytes, rate: u64, width: u32) -> Result[(), Error] noall
 fn negotiate(
     mode: DeviceMode,
     endpoint: DeviceInfo,
-    read: scoped fn(Property) -> Result[Bytes, Error] waits,
-) -> Result[Route, Error] waits {
+    read: scoped fn(Property) -> Result[Bytes, Error],
+) -> Result[Route, Error] {
     let object = endpoint.object
     let scope = scope_of(mode)
     let shape = layout(read(property(object, STREAM_CONFIGURATION, scope))?)?

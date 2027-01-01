@@ -127,7 +127,7 @@ pub fn open_device(
     channels: u64,
     ring_frames: u64,
     use_null_backend: bool,
-) -> Result[Device, Error] waits {
+) -> Result[Device, Error] {
     open_device_on(ctx, mode, SystemDefault, channels, ring_frames, use_null_backend)
 }
 
@@ -138,7 +138,7 @@ pub fn open_device_on(
     channels: u64,
     ring_frames: u64,
     use_null_backend: bool,
-) -> Result[Device, Error] waits {
+) -> Result[Device, Error] {
     if channels < 1 || channels > 2 || ring_frames < 64 || ring_frames > 480000 {
         return Error(BadArg)
     }
@@ -265,7 +265,7 @@ fn win_error(take e: wasapi.Error) -> Error {
 
 /// Linux snapshots PipeWire endpoints. An absent daemon leaves the null backend usable.
 /// macOS and Windows query the system on each enumeration.
-pub fn discover(audio: Foreign[Audio], clock: Clock) -> Result[Context, Error] waits {
+pub fn discover(audio: Foreign[Audio], clock: Clock) -> Result[Context, Error] {
     let registry: Option[pipewire.Inventory] = if target.os == (Linux : target.Os) {
         pipewire.inventory_if_present(audio) ?=> pw_error
     } else {
@@ -274,7 +274,7 @@ pub fn discover(audio: Foreign[Audio], clock: Clock) -> Result[Context, Error] w
     Ok(Context(audio: audio, clock: clock, registry: take registry))
 }
 
-fn start_session(dev: Device, playback: bool) -> Result[Session, Error] waits {
+fn start_session(dev: Device, playback: bool) -> Result[Session, Error] {
     let pcm = list.slice(dev.primed.data, 0, dev.primed.used)
     if target.os == (Linux : target.Os) {
         let Some(nodes) = dev.context.registry else {
@@ -342,7 +342,7 @@ fn start_session(dev: Device, playback: bool) -> Result[Session, Error] waits {
     }
 }
 
-pub fn start_device(mut dev: Device) -> Result[(), Error] waits {
+pub fn start_device(mut dev: Device) -> Result[(), Error] {
     if dev.state != Stopped {
         return Error(InvalidState)
     }
@@ -539,7 +539,7 @@ pub fn device_state(mut dev: Device) -> DeviceState {
     dev.state
 }
 
-pub fn refresh_device(mut dev: Device) -> DeviceState waits {
+pub fn refresh_device(mut dev: Device) -> DeviceState {
     if device_state(mut dev) != Running || dev.null {
         return dev.state
     }
@@ -583,7 +583,7 @@ pub fn device_stats_into(mut dev: Device, mut buf: Bytes) -> Result[DeviceStats,
     Ok(s)
 }
 
-fn stop(mut s: Session) -> Result[(), Error] waits {
+fn stop(mut s: Session) -> Result[(), Error] {
     if target.os == (Linux : target.Os) {
         if let Some(mut p) = s.pw {
             pipewire.stop_live(mut p) ?=> pw_error
@@ -600,7 +600,7 @@ fn stop(mut s: Session) -> Result[(), Error] waits {
     Ok(())
 }
 
-pub fn stop_device(mut dev: Device) -> Result[(), Error] waits {
+pub fn stop_device(mut dev: Device) -> Result[(), Error] {
     if dev.state == Stopped {
         return Ok(())
     }
@@ -617,13 +617,28 @@ pub fn stop_device(mut dev: Device) -> Result[(), Error] waits {
     Ok(())
 }
 
-pub fn reopen_device(mut dev: Device, ctx: Context) -> Result[(), Error] waits {
+pub fn reopen_device(mut dev: Device, ctx: Context) -> Result[(), Error] {
     stop_device(mut dev)?
     dev.context = clone(ctx)
     start_device(mut dev)
 }
 
-pub fn close_device(take dev: Device) waits {
+/// Close a stopped playback device on its owner task. Only the null backend retains samples.
+pub fn close_playback(take dev: Device) -> Result[Bytes, Error] {
+    if dev.state != Stopped || dev.mode != Playback {
+        return Error(InvalidState)
+    }
+    let mut pcm: Bytes = []
+    if dev.null {
+        let n = dev.tap.used
+        pcm = list.filled(n, 0u8)
+        let Device(tap: mut tap, ..) = take dev
+        assert(pipewire.read(mut tap, mut pcm, n) == n)
+    }
+    Ok(take pcm)
+}
+
+pub fn close_device(take dev: Device) {
     let _ = take dev
 }
 
@@ -683,7 +698,7 @@ pub fn enumerate_devices(
     ctx: Context,
     direction: DeviceDirection,
     max_devices: u64,
-) -> Result[DeviceList, Error] waits {
+) -> Result[DeviceList, Error] {
     if max_devices > MAX_DEVICES {
         return Error(BadArg)
     }
@@ -773,15 +788,15 @@ pub fn enumerate_devices(
     Ok(take result)
 }
 
-pub fn list_playback_devices(ctx: Context, limit: u64) -> Result[DeviceList, Error] waits {
+pub fn list_playback_devices(ctx: Context, limit: u64) -> Result[DeviceList, Error] {
     enumerate_devices(ctx, Output, limit)
 }
 
-pub fn list_capture_devices(ctx: Context, limit: u64) -> Result[DeviceList, Error] waits {
+pub fn list_capture_devices(ctx: Context, limit: u64) -> Result[DeviceList, Error] {
     enumerate_devices(ctx, Input, limit)
 }
 
-pub fn backend_availability(ctx: Context) -> Result[BackendAvailability, Error] waits {
+pub fn backend_availability(ctx: Context) -> Result[BackendAvailability, Error] {
     let outputs = list_playback_devices(ctx, 0)?
     let inputs = list_capture_devices(ctx, 0)?
     let available = outputs.total_found > 0 || inputs.total_found > 0

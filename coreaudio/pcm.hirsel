@@ -64,7 +64,7 @@ pub fn input_io_proc(
     object: u32,
     abl: Bytes,
     mut buffers: List[AudioBuffer],
-    load: scoped fn(u64, mut Bytes, u64) -> bool noalloc,
+    load: scoped fn(u64, mut Bytes, u64) -> bool nowait noalloc,
 ) -> Result[(), Error] noalloc {
     bind_period(mut io, object, abl, mut buffers)?
     for i in 0u64 .. list.len(buffers) {
@@ -82,7 +82,7 @@ pub fn output_io_proc(
     object: u32,
     abl: Bytes,
     mut buffers: List[AudioBuffer],
-    store: scoped fn(u64, Bytes) -> bool noalloc,
+    store: scoped fn(u64, Bytes) -> bool nowait noalloc,
 ) -> Result[(), Error] noalloc {
     bind_period(mut io, object, abl, mut buffers)?
     render(mut io, object, mut buffers)?

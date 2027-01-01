@@ -2,7 +2,7 @@ fn probe(
     audio: Foreign[miniaudio.Audio],
     c: Clock,
     out: Stdout,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let ctx = miniaudio.discover(audio, c)?
     let available = miniaudio.backend_availability(ctx)?
     let outputs = miniaudio.list_playback_devices(ctx, 64)?
@@ -28,7 +28,7 @@ fn probe(
     Ok(())
 }
 
-pub fn main(audio: Foreign[miniaudio.Audio], c: Clock, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(audio: Foreign[miniaudio.Audio], c: Clock, out: Stdout) -> Result[(), Exit] {
     probe(audio, c, out) ?=> |_| Exit(status: 1u8)
     Ok(())
 }
